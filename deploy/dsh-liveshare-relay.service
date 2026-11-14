@@ -1,0 +1,32 @@
+[Unit]
+Description=DSH LiveShare relay (self-hosted)
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/data/disk/dsh-runtime /data/disk/dsh-home
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/data/disk/dsh-runtime/dsh-liveshare-relay
+Environment=HOME=/home/ubuntu
+Environment=NODE_ENV=production
+EnvironmentFile=/data/disk/dsh-home/liveshare-relay/relay.env
+ExecStart=/usr/bin/node lib/main.js
+Restart=always
+RestartSec=5
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/data/disk/dsh-home/liveshare-relay
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target
