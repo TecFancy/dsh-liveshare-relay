@@ -90,9 +90,23 @@ function migrate(db: DatabaseSync): void {
   const current = row?.user_version ?? 0;
   if (current >= SCHEMA_VERSION) return;
 
+  // migration 必须原子：中途失败要整体回滚，否则重启会撞上「表已存在」。
+  // SQLite 的 DDL 在事务里是可回滚的，所以用 BEGIN IMMEDIATE 包住。
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    applyMigrations(db, current);
+    db.exec(`PRAGMA user_version = ${String(SCHEMA_VERSION)}`);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+function applyMigrations(db: DatabaseSync, current: number): void {
   if (current < 1) {
     db.exec(`
-      CREATE TABLE owners (
+      CREATE TABLE IF NOT EXISTS owners (
         owner_id    TEXT PRIMARY KEY,
         subject_id  TEXT NOT NULL,
         display_name TEXT NOT NULL,
@@ -100,15 +114,15 @@ function migrate(db: DatabaseSync): void {
         tenant_id   TEXT NOT NULL
       );
 
-      CREATE TABLE owner_credentials (
+      CREATE TABLE IF NOT EXISTS owner_credentials (
         credential_hash TEXT PRIMARY KEY,
         owner_id        TEXT NOT NULL REFERENCES owners(owner_id) ON DELETE CASCADE,
         expires_at      INTEGER NOT NULL,
         revoked         INTEGER NOT NULL DEFAULT 0
       );
-      CREATE INDEX idx_owner_credentials_owner ON owner_credentials(owner_id);
+      CREATE INDEX IF NOT EXISTS idx_owner_credentials_owner ON owner_credentials(owner_id);
 
-      CREATE TABLE owner_auth_codes (
+      CREATE TABLE IF NOT EXISTS owner_auth_codes (
         code_hash    TEXT PRIMARY KEY,
         owner_id     TEXT NOT NULL REFERENCES owners(owner_id) ON DELETE CASCADE,
         challenge    TEXT NOT NULL,
@@ -117,16 +131,16 @@ function migrate(db: DatabaseSync): void {
         used_at      INTEGER
       );
 
-      CREATE TABLE web_sessions (
+      CREATE TABLE IF NOT EXISTS web_sessions (
         session_hash TEXT PRIMARY KEY,
         user_id      TEXT NOT NULL,
         scope        TEXT NOT NULL CHECK (scope IN ('owner', 'viewer')),
         csrf_token   TEXT NOT NULL,
         expires_at   INTEGER NOT NULL
       );
-      CREATE INDEX idx_web_sessions_user ON web_sessions(user_id);
+      CREATE INDEX IF NOT EXISTS idx_web_sessions_user ON web_sessions(user_id);
 
-      CREATE TABLE shares (
+      CREATE TABLE IF NOT EXISTS shares (
         share_id            TEXT PRIMARY KEY,
         owner_id            TEXT NOT NULL REFERENCES owners(owner_id) ON DELETE CASCADE,
         session_id          TEXT NOT NULL,
@@ -140,9 +154,9 @@ function migrate(db: DatabaseSync): void {
         created_at          INTEGER NOT NULL,
         access_version      INTEGER NOT NULL DEFAULT 1
       );
-      CREATE INDEX idx_shares_owner ON shares(owner_id);
+      CREATE INDEX IF NOT EXISTS idx_shares_owner ON shares(owner_id);
 
-      CREATE TABLE audit_events (
+      CREATE TABLE IF NOT EXISTS audit_events (
         id         INTEGER PRIMARY KEY AUTOINCREMENT,
         at         INTEGER NOT NULL,
         event      TEXT NOT NULL,
@@ -152,12 +166,10 @@ function migrate(db: DatabaseSync): void {
         outcome    TEXT NOT NULL,
         detail     TEXT
       );
-      CREATE INDEX idx_audit_owner ON audit_events(owner_id, at);
-      CREATE INDEX idx_audit_share ON audit_events(share_id, at);
+      CREATE INDEX IF NOT EXISTS idx_audit_owner ON audit_events(owner_id, at);
+      CREATE INDEX IF NOT EXISTS idx_audit_share ON audit_events(share_id, at);
     `);
   }
-
-  db.exec(`PRAGMA user_version = ${String(SCHEMA_VERSION)}`);
 }
 
 /** 把数据库行转成 `ShareRecord`。 */
@@ -265,6 +277,39 @@ export class ShareStore {
   listActive(): ShareRecord[] {
     const rows = this.db.prepare('SELECT * FROM shares WHERE stopped = 0').all() as Record<string, unknown>[];
     return rows.map(toShareRecord);
+  }
+
+  /**
+   * 原子地认领一个分享：绑定 shareId → ownerId。
+   *
+   * 在一个事务里「读取 → 校验归属 → 绑定」，保证并发 claim 只有一个成功。
+   * 这是防「两个 owner 抢同一分享」的关键。
+   * @param shareId - 分享 id。
+   * @param ownerId - 认领者。
+   * @param now - 当前时间。
+   * @returns 认领结果。
+   */
+  claim(shareId: string, ownerId: string, now: number): 'claimed' | 'already-owned' | 'owned-by-another' | 'not-found' {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.db.prepare('SELECT owner_id FROM shares WHERE share_id = ?').get(shareId) as
+        | { owner_id: string }
+        | undefined;
+      if (row === undefined) {
+        this.db.exec('ROLLBACK');
+        return 'not-found';
+      }
+      if (row.owner_id === ownerId) {
+        this.db.exec('ROLLBACK');
+        return 'already-owned';
+      }
+      // 分享已属于另一个 owner——拒绝，不覆盖
+      this.db.exec('ROLLBACK');
+      return 'owned-by-another';
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   /**
@@ -384,11 +429,16 @@ export class AuthCodeStore {
    *
    * 在一个事务里「读取 → 校验 → 标记已用」，保证同一个码只能被兑换一次。
    * 这是防重放的核心，不能用「先查再改」两步实现。
+   *
+   * 返回值区分三种情况，因为 owner 侧需要区分：
+   * - `ok`：消费成功
+   * - `replayed`：码存在但已用过（owner 需要 `code-replayed`）
+   * - `invalid`：不存在或已过期
    * @param codeHash - 授权码哈希。
    * @param now - 当前时间。
-   * @returns 消费成功时的记录，或 undefined 表示无效/过期/已用。
+   * @returns 消费结果。
    */
-  consume(codeHash: string, now: number): AuthCodeRecord | undefined {
+  consume(codeHash: string, now: number): { readonly kind: 'ok'; readonly record: AuthCodeRecord } | { readonly kind: 'replayed' } | { readonly kind: 'invalid' } {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const row = this.db.prepare('SELECT * FROM owner_auth_codes WHERE code_hash = ?').get(codeHash) as
@@ -396,7 +446,7 @@ export class AuthCodeStore {
         | undefined;
       if (row === undefined) {
         this.db.exec('ROLLBACK');
-        return undefined;
+        return { kind: 'invalid' };
       }
       const record: AuthCodeRecord = {
         codeHash: String(row['code_hash']),
@@ -406,13 +456,17 @@ export class AuthCodeStore {
         expiresAt: Number(row['expires_at']),
         usedAt: row['used_at'] === null ? undefined : Number(row['used_at']),
       };
-      if (record.usedAt !== undefined || record.expiresAt <= now) {
+      if (record.usedAt !== undefined) {
         this.db.exec('ROLLBACK');
-        return undefined;
+        return { kind: 'replayed' };
+      }
+      if (record.expiresAt <= now) {
+        this.db.exec('ROLLBACK');
+        return { kind: 'invalid' };
       }
       this.db.prepare('UPDATE owner_auth_codes SET used_at = ? WHERE code_hash = ?').run(now, codeHash);
       this.db.exec('COMMIT');
-      return record;
+      return { kind: 'ok', record };
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;

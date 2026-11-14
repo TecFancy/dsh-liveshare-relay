@@ -163,3 +163,20 @@ describe('RateLimiter', () => {
     expect(limiter.isBlocked('user', 100_000)).toBe(false);
   });
 });
+
+describe('RateLimiter 内存管理', () => {
+  it('prune 后空桶被删除，size 归零', () => {
+    const limiter = new RateLimiter(3, 60_000);
+    for (let i = 0; i < 100; i++) limiter.recordFailure(`ip-${String(i)}`, 1_000);
+    expect(limiter.size).toBe(100);
+    limiter.prune(100_000);
+    expect(limiter.size).toBe(0);
+  });
+
+  it('未过期的桶在 prune 后保留', () => {
+    const limiter = new RateLimiter(3, 60_000);
+    limiter.recordFailure('active', 50_000);
+    limiter.prune(51_000);
+    expect(limiter.size).toBe(1);
+  });
+});

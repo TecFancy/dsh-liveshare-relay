@@ -75,6 +75,19 @@ npm test
 npm run build
 ```
 
+## Dependency boundary
+
+The relay does **not** import Cordis and does not run inside a Cordis composition. It is a plain
+Node HTTP/WebSocket service.
+
+`@deepseek-ai/cordis` does appear in `node_modules` as a **transitive peer** of
+`@deepseek-ai/dsh-experimental-liveshare-protocol` (which declares it as a peer for its own consumers).
+Nothing in `src/` imports it, and the relay never loads a Cordis plugin. The protocol package is used
+only for its frame codecs and identity helpers, which are plain functions.
+
+This distinction matters for the "no Cordis dependency" acceptance criterion: the criterion is about
+**runtime coupling**, not about whether the package happens to sit in the install tree.
+
 ## Design notes
 
 - **Owner credentials are signed *and* hashed.** The signature lets the DSH owner decode the payload

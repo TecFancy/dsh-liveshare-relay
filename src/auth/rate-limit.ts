@@ -73,12 +73,23 @@ export class RateLimiter {
     return Math.max(0, oldest + this.windowMs - now);
   }
 
-  /** 清理所有桶里的过期记录，防止内存无限增长。 */
+  /**
+   * 清理所有桶里的过期记录，防止内存无限增长。
+   *
+   * 空桶会被删除。调用方应该定期调用（例如每分钟一次），
+   * 否则大量一次性 key（如扫描器用不同 IP 尝试）会让 Map 无限增长。
+   * @param now - 当前时间。
+   */
   prune(now: number): void {
     for (const [key, bucket] of this.buckets) {
       this.pruneBucket(bucket, now);
       if (bucket.failures.length === 0) this.buckets.delete(key);
     }
+  }
+
+  /** 当前桶数量，用于监控和测试。 */
+  get size(): number {
+    return this.buckets.size;
   }
 
   private pruneBucket(bucket: Bucket, now: number): void {

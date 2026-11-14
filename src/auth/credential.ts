@@ -102,10 +102,13 @@ export function verifyCredentialSignature(credential: string, secret: Buffer): b
 }
 
 /**
- * 完整校验：签名有效 + 未过期。
+ * 密码学校验：签名有效 + 未过期。
  *
- * 注意这只做「密码学层面」的校验。**是否被撤销必须另外查数据库**——
- * 签名有效不代表 credential 仍然有效，撤销是服务端状态。
+ * **这不是完整的授权判断。** 它只回答「这个 credential 是不是我们签发的、有没有过期」，
+ * 不回答「它是否已被撤销」。撤销是服务端状态，必须查数据库。
+ *
+ * 单独使用这个函数做授权判断是**错误**的：一个已撤销的 credential 在这里仍然通过。
+ * 业务代码应该用 `authenticateCredential()`，它把两轨合在一起。
  * @param credential - credential 字符串。
  * @param secret - 签名密钥。
  * @param now - 当前时间。
@@ -117,4 +120,53 @@ export function verifyCredential(credential: string, secret: Buffer, now: number
   if (payload === undefined) return undefined;
   if (payload.expiresAt <= now) return undefined;
   return payload;
+}
+
+/** 撤销查询的最小接口，避免 credential 模块依赖整个 store。 */
+export interface RevocationLookup {
+  /**
+   * 查询一个 credential 哈希是否仍然有效（未撤销、未过期）。
+   * @param credentialHash - 明文 credential 的哈希。
+   * @param now - 当前时间。
+   * @returns 有效时返回记录，否则 undefined。
+   */
+  verifyCredential(credentialHash: string, now: number): { readonly ownerId: string } | undefined;
+}
+
+/** 完整认证的结果。 */
+export type AuthenticateResult =
+  | { readonly ok: true; readonly ownerId: string; readonly payload: CredentialPayload }
+  | { readonly ok: false; readonly reason: 'invalid-signature' | 'expired' | 'revoked' };
+
+/**
+ * 完整认证：签名 + 过期 + 撤销，三轨合一。
+ *
+ * **这是业务代码唯一应该调用的入口。** 它保证：
+ * 1. credential 是我们签发的（签名）
+ * 2. 没有过期（payload.expiresAt）
+ * 3. 没有被撤销（数据库）
+ *
+ * 任何一轨失败都拒绝，且不区分「签名错」和「已撤销」对外暴露的细节——
+ * 但内部返回 reason 便于审计。
+ * @param credential - credential 字符串。
+ * @param secret - 签名密钥。
+ * @param lookup - 撤销查询。
+ * @param hash - 把明文 credential 哈希成存储键的函数。
+ * @param now - 当前时间。
+ * @returns 认证结果。
+ */
+export function authenticateCredential(
+  credential: string,
+  secret: Buffer,
+  lookup: RevocationLookup,
+  hash: (value: string) => string,
+  now: number,
+): AuthenticateResult {
+  if (!verifyCredentialSignature(credential, secret)) return { ok: false, reason: 'invalid-signature' };
+  const payload = decodeCredential(credential);
+  if (payload === undefined) return { ok: false, reason: 'invalid-signature' };
+  if (payload.expiresAt <= now) return { ok: false, reason: 'expired' };
+  const record = lookup.verifyCredential(hash(credential), now);
+  if (record === undefined) return { ok: false, reason: 'revoked' };
+  return { ok: true, ownerId: record.ownerId, payload };
 }

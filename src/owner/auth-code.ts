@@ -84,12 +84,15 @@ export class OwnerAuthService {
    * @returns 兑换结果。
    */
   redeem(code: string, verifier: string, now: number): RedeemResult {
-    const record = this.authCodes.consume(hashToken(code), now);
-    if (record === undefined) {
-      // 无法区分「不存在」「过期」「已用」，统一返回 invalid-code。
-      // 但如果是已用，owner 侧需要知道是重放——这里通过二次查询判断。
+    const consumed = this.authCodes.consume(hashToken(code), now);
+    if (consumed.kind === 'replayed') {
+      // owner 侧用 `code-replayed` 区分「重放」和「一般失败」，必须原样返回
+      return { ok: false, error: 'code-replayed' };
+    }
+    if (consumed.kind === 'invalid') {
       return { ok: false, error: 'invalid-code' };
     }
+    const record = consumed.record;
 
     // PKCE 校验：S256 only
     const expected = pkceChallenge(verifier);

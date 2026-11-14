@@ -186,3 +186,80 @@ describe('完整校验', () => {
     expect(verifyCredential(credential, randomBytes(32), 1_700_000_000_000)).toBeUndefined();
   });
 });
+
+describe('完整认证（三轨合一）', () => {
+  it('有效 credential 通过', async () => {
+    const { authenticateCredential } = await import('../src/auth/credential.js');
+    const { openStores, hashToken } = await import('../src/store/index.js');
+    const stores = openStores(':memory:');
+    stores.owners.upsert({
+      ownerId: 'o1',
+      subjectId: 's1',
+      displayName: 'O',
+      providerId: 'relay',
+      tenantId: 'default',
+    });
+    const credential = issueCredential({ payload, secret });
+    stores.owners.saveCredential({
+      credentialHash: hashToken(credential),
+      ownerId: 'o1',
+      expiresAt: payload.expiresAt,
+      revoked: false,
+    });
+    const result = authenticateCredential(credential, secret, stores.owners, hashToken, 1_700_000_000_000);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.ownerId).toBe('o1');
+  });
+
+  it('撤销后完整认证失败（这是 verifyCredential 单独做不到的）', async () => {
+    const { authenticateCredential } = await import('../src/auth/credential.js');
+    const { openStores, hashToken } = await import('../src/store/index.js');
+    const stores = openStores(':memory:');
+    stores.owners.upsert({
+      ownerId: 'o1',
+      subjectId: 's1',
+      displayName: 'O',
+      providerId: 'relay',
+      tenantId: 'default',
+    });
+    const credential = issueCredential({ payload, secret });
+    stores.owners.saveCredential({
+      credentialHash: hashToken(credential),
+      ownerId: 'o1',
+      expiresAt: payload.expiresAt,
+      revoked: false,
+    });
+    stores.owners.revokeCredential(hashToken(credential));
+
+    // 密码学校验仍然通过——这正是为什么不能单独用它
+    expect(verifyCredential(credential, secret, 1_700_000_000_000)).toBeDefined();
+    // 完整认证必须失败
+    const result = authenticateCredential(credential, secret, stores.owners, hashToken, 1_700_000_000_000);
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.reason).toBe('revoked');
+  });
+
+  it('签名无效时完整认证失败', async () => {
+    const { authenticateCredential } = await import('../src/auth/credential.js');
+    const { openStores, hashToken } = await import('../src/store/index.js');
+    const stores = openStores(':memory:');
+    const credential = issueCredential({ payload, secret });
+    const result = authenticateCredential(credential, randomBytes(32), stores.owners, hashToken, 1_700_000_000_000);
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.reason).toBe('invalid-signature');
+  });
+
+  it('过期时完整认证失败', async () => {
+    const { authenticateCredential } = await import('../src/auth/credential.js');
+    const { openStores, hashToken } = await import('../src/store/index.js');
+    const stores = openStores(':memory:');
+    const credential = issueCredential({ payload, secret });
+    const result = authenticateCredential(credential, secret, stores.owners, hashToken, 1_760_000_000_000);
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.reason).toBe('expired');
+  });
+});

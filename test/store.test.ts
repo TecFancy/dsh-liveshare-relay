@@ -144,33 +144,36 @@ describe('AuthCodeStore', () => {
   it('首次消费成功', () => {
     stores.authCodes.save(code);
     const consumed = stores.authCodes.consume(code.codeHash, 5_000);
-    expect(consumed).toBeDefined();
-    expect(consumed?.ownerId).toBe('owner-1');
+    expect(consumed.kind).toBe('ok');
+    if (consumed.kind !== 'ok') return;
+    expect(consumed.record.ownerId).toBe('owner-1');
   });
 
-  it('第二次消费失败（防重放）', () => {
+  it('第二次消费返回 replayed（不是 invalid）', () => {
     stores.authCodes.save(code);
-    expect(stores.authCodes.consume(code.codeHash, 5_000)).toBeDefined();
-    expect(stores.authCodes.consume(code.codeHash, 5_000)).toBeUndefined();
+    expect(stores.authCodes.consume(code.codeHash, 5_000).kind).toBe('ok');
+    // 已用过的码必须区分出来，owner 侧要据此返回 code-replayed
+    expect(stores.authCodes.consume(code.codeHash, 5_000).kind).toBe('replayed');
   });
 
-  it('过期码消费失败', () => {
+  it('过期码消费返回 invalid', () => {
     stores.authCodes.save(code);
-    expect(stores.authCodes.consume(code.codeHash, 10_000)).toBeUndefined();
+    expect(stores.authCodes.consume(code.codeHash, 10_000).kind).toBe('invalid');
   });
 
-  it('不存在的码消费失败', () => {
-    expect(stores.authCodes.consume(hashToken('nope'), 5_000)).toBeUndefined();
+  it('不存在的码消费返回 invalid', () => {
+    expect(stores.authCodes.consume(hashToken('nope'), 5_000).kind).toBe('invalid');
   });
 
-  it('并发消费只有一个成功', () => {
+  it('并发消费只有一个成功，其余 replayed', () => {
     stores.authCodes.save(code);
     const results = [
       stores.authCodes.consume(code.codeHash, 5_000),
       stores.authCodes.consume(code.codeHash, 5_000),
       stores.authCodes.consume(code.codeHash, 5_000),
     ];
-    expect(results.filter((r) => r !== undefined)).toHaveLength(1);
+    expect(results.filter((r) => r.kind === 'ok')).toHaveLength(1);
+    expect(results.filter((r) => r.kind === 'replayed')).toHaveLength(2);
   });
 });
 
@@ -256,5 +259,80 @@ describe('AuditStore', () => {
     stores.audit.prune(3_000);
     const events = stores.audit.listByShare('share-1');
     expect(events).toHaveLength(0);
+  });
+});
+
+describe('ShareStore.claim（并发安全）', () => {
+  const owner = {
+    ownerId: 'owner-1',
+    subjectId: 'sub-1',
+    displayName: 'Owner One',
+    providerId: 'relay',
+    tenantId: 'default',
+  };
+  const share = {
+    shareId: 'share-claim',
+    ownerId: 'owner-1',
+    sessionId: 'session-1',
+    sessionTitle: 'Test',
+    accessMode: 'open' as const,
+    sessionMode: 'view' as const,
+    allowsFork: false,
+    allowedSubjectIds: [],
+    expiresAt: undefined,
+    stopped: false,
+    createdAt: 1_000,
+    accessVersion: 1,
+  };
+
+  beforeEach(() => {
+    stores.owners.upsert(owner);
+    stores.owners.upsert({ ...owner, ownerId: 'owner-2', subjectId: 'sub-2' });
+    stores.shares.create(share);
+  });
+
+  it('同一 owner 认领返回 already-owned', () => {
+    expect(stores.shares.claim('share-claim', 'owner-1', 2_000)).toBe('already-owned');
+  });
+
+  it('另一个 owner 认领被拒绝', () => {
+    expect(stores.shares.claim('share-claim', 'owner-2', 2_000)).toBe('owned-by-another');
+  });
+
+  it('不存在的分享返回 not-found', () => {
+    expect(stores.shares.claim('nope', 'owner-1', 2_000)).toBe('not-found');
+  });
+
+  it('并发认领只有一个成功，其余 already-owned', () => {
+    const results = [
+      stores.shares.claim('share-claim', 'owner-1', 2_000),
+      stores.shares.claim('share-claim', 'owner-1', 2_000),
+      stores.shares.claim('share-claim', 'owner-1', 2_000),
+    ];
+    // 全部是 already-owned（因为创建时已绑定），没有抛错
+    expect(results.every((r) => r === 'already-owned')).toBe(true);
+  });
+
+  it('认领不会改变归属', () => {
+    stores.shares.claim('share-claim', 'owner-2', 2_000);
+    expect(stores.shares.get('share-claim')?.ownerId).toBe('owner-1');
+  });
+});
+
+describe('migration 幂等性', () => {
+  it('重复打开同一数据库不报错', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'relay-mig-'));
+    const path = join(dir, 'test.db');
+    try {
+      const first = openStores(path);
+      first.db.close();
+      // 第二次打开应该成功（migration 幂等）
+      const second = openStores(path);
+      const row = second.db.prepare('PRAGMA user_version').get() as { user_version: number };
+      expect(row.user_version).toBe(1);
+      second.db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

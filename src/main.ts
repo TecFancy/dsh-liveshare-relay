@@ -240,8 +240,20 @@ async function main(): Promise<void> {
   const { host, port } = await relay.listen();
   process.stdout.write(`relay listening on http://${host}:${String(port)}\n`);
 
+  // 定期清理：过期 session、授权码、限速空桶、审计保留期。
+  // 不清理会让内存和数据库无限增长——第三方 relay 的 shares.json 就是这么烂掉的。
+  const pruneTimer = setInterval(() => {
+    const now = Date.now();
+    relay.sessions.prune(now);
+    relay.stores.authCodes.prune(now);
+    relay.stores.sessions.prune(now);
+    relay.stores.audit.prune(now - 90 * 24 * 3600_000);
+  }, 60_000);
+  pruneTimer.unref();
+
   const shutdown = (signal: string): void => {
     process.stdout.write(`relay: received ${signal}, shutting down\n`);
+    clearInterval(pruneTimer);
     void relay.close().then(() => {
       process.exit(0);
     });

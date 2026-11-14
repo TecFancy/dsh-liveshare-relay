@@ -8,7 +8,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { readForm, readJson, sendJson, sendHtml, sendText, BodyTooLargeError } from '../http/index.js';
 import { hashToken, type Stores } from '../store/index.js';
-import { verifyCredential } from '../auth/credential.js';
+import { verifyCredential, authenticateCredential } from '../auth/credential.js';
 import type { OwnerAuthService } from './auth-code.js';
 import type { TunnelManager } from './tunnel.js';
 
@@ -52,21 +52,16 @@ function bearerOf(req: IncomingMessage): string {
 /**
  * 校验 owner credential 并返回 ownerId。
  *
- * 双轨校验：签名有效 **且** 数据库里未撤销。
+ * 走 `authenticateCredential()` 的三轨校验（签名 + 过期 + 撤销），
+ * 不手写组合逻辑——手写容易漏掉某一轨。
  * @param credential - credential 字符串。
  * @param deps - 依赖。
  * @returns ownerId，或 undefined。
  */
 function authenticateOwner(credential: string, deps: OwnerEndpointDeps): string | undefined {
   if (credential === '') return undefined;
-  const now = deps.now();
-  // 第一轨：签名 + 过期
-  const payload = verifyCredential(credential, deps.signingSecret, now);
-  if (payload === undefined) return undefined;
-  // 第二轨：数据库撤销状态
-  const record = deps.stores.owners.verifyCredential(hashToken(credential), now);
-  if (record === undefined) return undefined;
-  return record.ownerId;
+  const result = authenticateCredential(credential, deps.signingSecret, deps.stores.owners, hashToken, deps.now());
+  return result.ok ? result.ownerId : undefined;
 }
 
 /**
@@ -182,16 +177,17 @@ function handleClaim(req: IncomingMessage, res: ServerResponse, url: URL, deps: 
     sendJson(res, 401, { error: 'owner-credential-required' });
     return;
   }
-  const share = deps.stores.shares.get(shareId);
-  if (share === undefined) {
+  // 原子 claim：并发下只有一个成功，且不会覆盖他人归属
+  const outcome = deps.stores.shares.claim(shareId, ownerId, deps.now());
+  if (outcome === 'not-found') {
     sendJson(res, 404, { error: 'share-not-found' });
     return;
   }
-  // 归属校验：不能认领别人的分享
-  if (share.ownerId !== ownerId) {
+  if (outcome === 'owned-by-another') {
     sendJson(res, 403, { error: 'share-owned-by-another-owner' });
     return;
   }
+  // claimed 和 already-owned 都返回 claimed: true——owner 侧只关心「这个分享归我了」
   const payload = verifyCredential(credential, deps.signingSecret, deps.now());
   sendJson(res, 200, {
     claimed: true,
