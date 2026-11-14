@@ -1,17 +1,20 @@
 /**
- * Relay 主入口：组装配置、存储、认证，启动 HTTP 服务。
- *
- * P1 阶段只提供健康检查和登录页骨架，协议端点留给 P2/P3。
- * 但服务必须能独立启动、重启、优雅关闭——这是 P1 的验收标准。
+ * Relay 主入口：组装配置、存储、认证、隧道，启动 HTTP + WebSocket 服务。
  */
 
 import { createServer, type Server } from 'node:http';
+import { WebSocketServer, type WebSocket } from 'ws';
 import { loadConfig, ConfigError, type RelayConfig } from './config/index.js';
 import { openStores, type Stores } from './store/index.js';
 import { loadUsers, UserDirectory, UsersFileError } from './auth/users.js';
 import { SessionService } from './auth/session.js';
 import { RateLimiter } from './auth/rate-limit.js';
 import { sendJson, sendText, requestUrl } from './http/index.js';
+import { OwnerAuthService } from './owner/auth-code.js';
+import { TunnelManager } from './owner/tunnel.js';
+import { parseRegistration, RegistrationRejected } from './owner/registration.js';
+import { routeOwnerEndpoint, type OwnerEndpointDeps } from './owner/endpoints.js';
+import { currentOwnerId, ensureOwnerRecord, handleLoginPage, handleLoginSubmit, handleLogout, type LoginDeps } from './owner/login.js';
 
 /** 运行中的 Relay 实例。 */
 export interface Relay {
@@ -19,11 +22,9 @@ export interface Relay {
   readonly stores: Stores;
   readonly users: UserDirectory;
   readonly sessions: SessionService;
-  readonly loginLimiter: RateLimiter;
+  readonly tunnel: TunnelManager;
   readonly server: Server;
-  /** 启动监听。 */
   listen(): Promise<{ host: string; port: number }>;
-  /** 优雅关闭：停止接受新连接，关闭数据库。 */
   close(): Promise<void>;
 }
 
@@ -31,13 +32,40 @@ export interface Relay {
  * 创建一个 Relay 实例（不启动监听）。
  * @param config - 已校验的配置。
  * @returns Relay 实例。
- * @throws {UsersFileError} 用户目录不可读或格式非法时。
  */
 export function createRelay(config: RelayConfig): Relay {
   const users = new UserDirectory(loadUsers(config.usersFile));
   const stores = openStores(config.databasePath);
   const sessions = new SessionService(stores.sessions, config.sessionTtlMs);
   const loginLimiter = new RateLimiter(config.loginMaxAttempts, config.loginWindowMs);
+  const tunnel = new TunnelManager();
+  const authService = new OwnerAuthService(
+    stores.authCodes,
+    stores.owners,
+    config.signingSecret,
+    config.ownerAuthCodeTtlMs,
+    config.ownerCredentialTtlMs,
+  );
+
+  const now = (): number => Date.now();
+
+  const loginDeps: LoginDeps = {
+    users,
+    sessions,
+    limiter: loginLimiter,
+    trustProxy: config.trustProxy,
+    publicUrl: config.publicUrl,
+    now,
+  };
+
+  const ownerDeps: OwnerEndpointDeps = {
+    stores,
+    authService,
+    tunnel,
+    signingSecret: config.signingSecret,
+    maxBodyBytes: config.maxRequestBodyBytes,
+    now,
+  };
 
   const server = createServer((req, res) => {
     void handleRequest(req, res).catch((error: unknown) => {
@@ -50,6 +78,53 @@ export function createRelay(config: RelayConfig): Relay {
     });
   });
 
+  const wss = new WebSocketServer({ noServer: true, maxPayload: config.maxWebSocketPayloadBytes });
+
+  server.on('upgrade', (req, socket, head) => {
+    const url = requestUrl(req);
+    if (url.pathname !== '/__tunnel_gateway__') {
+      // 拒绝必须在 101 之前用 HTTP 状态码给出，否则 owner 会无限重连
+      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    let registration;
+    try {
+      registration = parseRegistration(url);
+    } catch (error) {
+      const status = error instanceof RegistrationRejected ? error.status : 400;
+      const message = error instanceof Error ? error.message : 'bad registration';
+      socket.write(
+        `HTTP/1.1 ${String(status)} ${statusText(status)}\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: ${String(Buffer.byteLength(message))}\r\n\r\n${message}`,
+      );
+      socket.destroy();
+      return;
+    }
+
+    // 认证：Bearer gateway token 必须存在
+    const authHeader = req.headers['authorization'];
+    const authValue = Array.isArray(authHeader) ? authHeader[0] : authHeader;
+    const tokenMatch = authValue === undefined ? null : /^Bearer (.+)$/u.exec(authValue.trim());
+    const gatewayToken = tokenMatch?.[1] ?? '';
+    if (gatewayToken === '') {
+      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    wss.handleUpgrade(req, socket, head, (ws: WebSocket) => {
+      tunnel.register(ws, registration, gatewayToken);
+      stores.audit.record({
+        at: now(),
+        event: 'owner.registered',
+        shareId: registration.shareId,
+        outcome: 'ok',
+        detail: `session=${registration.sessionId}`,
+      });
+    });
+  });
+
   async function handleRequest(
     req: import('node:http').IncomingMessage,
     res: import('node:http').ServerResponse,
@@ -57,17 +132,37 @@ export function createRelay(config: RelayConfig): Relay {
     const url = requestUrl(req);
     const path = url.pathname;
 
-    // 健康检查：不需要认证，供 systemd / 监控探活
+    // 健康检查：不需要认证
     if (path === '/__liveshare/health' || path === '/health') {
-      sendJson(res, 200, {
-        ok: true,
-        version: '0.1.0',
-        protocolVersion: 1,
-      });
+      sendJson(res, 200, { ok: true, version: '0.1.0', protocolVersion: 1 });
       return;
     }
 
-    // P1 阶段：其余路径返回 404，协议端点在 P2/P3 实现
+    // owner 登录
+    if (path === '/__liveshare/owner-login') {
+      if (req.method === 'GET') {
+        handleLoginPage(req, res, url, loginDeps);
+        return;
+      }
+      if (req.method === 'POST') {
+        await handleLoginSubmit(req, res, loginDeps, config.maxRequestBodyBytes);
+        return;
+      }
+      sendText(res, 405, 'method not allowed');
+      return;
+    }
+    if (path === '/__liveshare/owner-logout' && req.method === 'POST') {
+      handleLogout(req, res, loginDeps);
+      return;
+    }
+
+    // owner 协议端点
+    // 先确保 owner 记录存在（授权码和分享的外键目标），再交给端点处理
+    const sessionUserId = currentOwnerId(req, loginDeps);
+    const sessionOwnerId =
+      sessionUserId === undefined ? undefined : ensureOwnerRecord(sessionUserId, { ...loginDeps, owners: stores.owners });
+    if (await routeOwnerEndpoint(req, res, url, ownerDeps, sessionOwnerId)) return;
+
     sendText(res, 404, 'not found');
   }
 
@@ -76,7 +171,7 @@ export function createRelay(config: RelayConfig): Relay {
     stores,
     users,
     sessions,
-    loginLimiter,
+    tunnel,
     server,
     listen() {
       return new Promise((resolve, reject) => {
@@ -89,6 +184,8 @@ export function createRelay(config: RelayConfig): Relay {
     },
     close() {
       return new Promise((resolve, reject) => {
+        tunnel.closeAll();
+        wss.close();
         server.close((error) => {
           stores.db.close();
           if (error !== undefined) reject(error);
@@ -97,6 +194,23 @@ export function createRelay(config: RelayConfig): Relay {
       });
     },
   };
+}
+
+function statusText(status: number): string {
+  switch (status) {
+    case 400:
+      return 'Bad Request';
+    case 401:
+      return 'Unauthorized';
+    case 403:
+      return 'Forbidden';
+    case 404:
+      return 'Not Found';
+    case 426:
+      return 'Upgrade Required';
+    default:
+      return 'Error';
+  }
 }
 
 /** 进程入口。 */
@@ -140,7 +254,6 @@ async function main(): Promise<void> {
   });
 }
 
-// 只有直接运行时才启动，被 import 时不启动（测试需要）
 if (process.argv[1] !== undefined && import.meta.url === `file://${process.argv[1]}`) {
   void main();
 }
