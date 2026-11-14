@@ -6,7 +6,7 @@
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { readForm, readJson, sendJson, sendHtml, sendText, BodyTooLargeError } from '../http/index.js';
+import { readForm, readJson, sendJson, sendHtml, sendText, sendRedirect, BodyTooLargeError } from '../http/index.js';
 import { hashToken, type Stores } from '../store/index.js';
 import { verifyCredential, authenticateCredential } from '../auth/credential.js';
 import { safeEqual } from '../shared/crypto.js';
@@ -262,6 +262,7 @@ function handleAuthorizePage(
   url: URL,
   deps: OwnerEndpointDeps,
   csrfToken: string | undefined,
+  sessionOwnerId: string | undefined,
 ): void {
   const state = url.searchParams.get('state') ?? '';
   const challenge = url.searchParams.get('code_challenge') ?? '';
@@ -269,6 +270,13 @@ function handleAuthorizePage(
   const origin = url.searchParams.get('origin') ?? '';
   if (state === '' || challenge === '' || instance === '' || origin === '') {
     sendHtml(res, 400, renderError('Bad authorization request', 'The Harness host sent an incomplete request.'));
+    return;
+  }
+  // 未登录时先跳登录页，登录后回到这个授权页。
+  // 不这样做的话，用户会看到授权页、点 Authorize 才被拒——体验很差。
+  if (sessionOwnerId === undefined) {
+    const returnTo = `${url.pathname}${url.search}`;
+    sendRedirect(res, 302, `/__liveshare/owner-login?returnTo=${encodeURIComponent(returnTo)}`);
     return;
   }
   sendHtml(res, 200, renderAuthorizePage({ state, challenge, instance, origin, csrf: csrfToken ?? '' }));
@@ -429,7 +437,7 @@ export async function routeOwnerEndpoint(
 
   if (path === '/__liveshare/owner-authorize') {
     if (method === 'GET') {
-      handleAuthorizePage(req, res, url, deps, csrfToken);
+      handleAuthorizePage(req, res, url, deps, csrfToken, sessionOwnerId);
       return true;
     }
     if (method === 'POST') {

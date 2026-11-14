@@ -371,3 +371,35 @@ describe('CSRF 防护', () => {
     expect(res.status).toBe(403);
   });
 });
+
+describe('授权页未登录时跳转（修复 Sign in required）', () => {
+  it('未登录访问授权页返回 302 到登录页', async () => {
+    const res = await fetch(
+      `${baseUrl}/__liveshare/owner-authorize?state=s&code_challenge=c&instance=i&origin=${encodeURIComponent('http://a.com')}`,
+      { redirect: 'manual' },
+    );
+    expect(res.status).toBe(302);
+    const location = res.headers.get('location') ?? '';
+    expect(location).toContain('/__liveshare/owner-login');
+    expect(location).toContain('returnTo=');
+  });
+
+  it('登录后访问授权页返回 200', async () => {
+    const res = await fetch(
+      `${baseUrl}/__liveshare/owner-authorize?state=s&code_challenge=c&instance=i&origin=${encodeURIComponent('http://a.com')}`,
+      { headers: { cookie: `relay_owner_session=${ownerCookie}` }, redirect: 'manual' },
+    );
+    expect(res.status).toBe(200);
+  });
+
+  it('登录页的 returnTo 指向授权页', async () => {
+    const res = await fetch(
+      `${baseUrl}/__liveshare/owner-authorize?state=s&code_challenge=c&instance=i&origin=${encodeURIComponent('http://a.com')}`,
+      { redirect: 'manual' },
+    );
+    const location = res.headers.get('location') ?? '';
+    const returnTo = new URL(location, baseUrl).searchParams.get('returnTo') ?? '';
+    expect(returnTo).toContain('/__liveshare/owner-authorize');
+    expect(returnTo).toContain('state=s');
+  });
+});
