@@ -52,8 +52,10 @@ export class AssetCache {
    * @param now - 当前时间。
    */
   set(shareId: string, path: string, bytes: Buffer, contentType: string, now: number): void {
-    if (bytes.byteLength > this.maxEntryBytes) return;
     if (this.maxTotalBytes === 0) return;
+    // 单条上限不能超过总量上限，否则一条就能撑爆缓存
+    const effectiveEntryMax = Math.min(this.maxEntryBytes, this.maxTotalBytes);
+    if (bytes.byteLength > effectiveEntryMax) return;
 
     const key = this.keyOf(shareId, path);
     const existing = this.entries.get(key);

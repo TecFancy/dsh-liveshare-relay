@@ -232,7 +232,11 @@ export function createRelay(config: RelayConfig): Relay {
     const sessionUserId = currentOwnerId(req, loginDeps);
     const sessionOwnerId =
       sessionUserId === undefined ? undefined : ensureOwnerRecord(sessionUserId, { ...loginDeps, owners: stores.owners });
-    if (await routeOwnerEndpoint(req, res, url, ownerDeps, sessionOwnerId)) return;
+    // CSRF token 从 owner session 取，用于授权表单校验
+    const ownerSessionToken = readCookie(req.headers.cookie, COOKIE_NAMES.owner);
+    const ownerSessionRecord =
+      ownerSessionToken === '' ? undefined : sessions.verify(ownerSessionToken, 'owner', now());
+    if (await routeOwnerEndpoint(req, res, url, ownerDeps, sessionOwnerId, ownerSessionRecord?.csrfToken)) return;
 
     // viewer 路由
     if (await routeViewer(req, res, url)) return;
@@ -414,9 +418,19 @@ async function main(): Promise<void> {
     relay.stores.authCodes.prune(now);
     relay.stores.sessions.prune(now);
     relay.stores.audit.prune(now - 90 * 24 * 3600_000);
-    // 空闲超时的流：通知 owner 取消，释放资源
+    // 空闲超时的流：通过 RPC 通知 owner 取消，而不是 tunnel.cancel。
+    // tunnel.cancel 取消的是 pending 请求（按 tunnel 自己的 id 编号），
+    // 和 stream id 是两套编号，混用会取消掉无关的请求。
     for (const expired of relay.streams.prune(now)) {
-      relay.tunnel.cancel(expired.shareId, expired.id);
+      void relay.tunnel
+        .forward(expired.shareId, { op: 'stream-cancel', id: expired.id }, {
+          providerId: 'relay',
+          tenantId: 'default',
+          subjectId: 'relay-pruner',
+        })
+        .catch(() => {
+          // owner 可能已断线；流已经从本地跟踪里移除，不需要重试
+        });
     }
   }, 60_000);
   pruneTimer.unref();

@@ -84,6 +84,16 @@ beforeAll(async () => {
   // 走完整授权链路拿 credential
   const verifier = randomBytes(32).toString('base64url');
   const challenge = (await import('node:crypto')).createHash('sha256').update(verifier).digest('base64url');
+
+  // 先 GET 授权页拿 CSRF token
+  const pageRes = await fetch(
+    `${baseUrl}/__liveshare/owner-authorize?state=s1&code_challenge=${challenge}&instance=inst1&origin=${encodeURIComponent('http://127.0.0.1:3080')}`,
+    { headers: { cookie: `relay_owner_session=${ownerCookie}` } },
+  );
+  const pageHtml = await pageRes.text();
+  const csrfMatch = /name="csrf" value="([^"]*)"/u.exec(pageHtml);
+  const csrf = csrfMatch?.[1] ?? '';
+
   const authRes = await fetch(`${baseUrl}/__liveshare/owner-authorize`, {
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: `relay_owner_session=${ownerCookie}` },
@@ -92,6 +102,7 @@ beforeAll(async () => {
       code_challenge: challenge,
       instance: 'inst1',
       origin: 'http://127.0.0.1:3080',
+      csrf,
     }),
   });
   const authHtml = await authRes.text();
@@ -327,5 +338,36 @@ describe('viewer 访问控制', () => {
     });
     // owner session 不是 viewer session，应该跳转到 viewer 登录
     expect(res.status).toBe(302);
+  });
+});
+
+describe('CSRF 防护', () => {
+  it('缺 CSRF token 的授权提交被拒绝', async () => {
+    const res = await fetch(`${baseUrl}/__liveshare/owner-authorize`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: `relay_owner_session=${ownerCookie}` },
+      body: new URLSearchParams({
+        state: 's',
+        code_challenge: 'c',
+        instance: 'i',
+        origin: 'http://a.com',
+      }),
+    });
+    expect(res.status).toBe(403);
+  });
+
+  it('错误 CSRF token 的授权提交被拒绝', async () => {
+    const res = await fetch(`${baseUrl}/__liveshare/owner-authorize`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: `relay_owner_session=${ownerCookie}` },
+      body: new URLSearchParams({
+        state: 's',
+        code_challenge: 'c',
+        instance: 'i',
+        origin: 'http://a.com',
+        csrf: 'wrong-token',
+      }),
+    });
+    expect(res.status).toBe(403);
   });
 });

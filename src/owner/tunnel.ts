@@ -40,6 +40,9 @@ interface OwnerConnection {
 /** 请求超时。 */
 const REQUEST_TIMEOUT_MS = 30_000;
 
+/** 每个分享最多同时有多少个在途请求。 */
+const MAX_PENDING_PER_SHARE = 64;
+
 /** 隧道管理器。 */
 export class TunnelManager {
   /** shareId → 当前活跃连接。 */
@@ -120,12 +123,16 @@ export class TunnelManager {
    * @param body - 访客请求体（不透明）。
    * @param actor - relay 认证的访客身份。
    * @returns owner 的应答。
-   * @throws {Error} 分享不在线或请求超时时。
+   * @throws {Error} 分享不在线、pending 已满或请求超时时。
    */
   async forward(shareId: string, body: unknown, actor: ShareRpcActor): Promise<{ status: number; body?: unknown }> {
     const connection = this.connections.get(shareId);
     if (connection === undefined) {
       throw new Error('owner-offline');
+    }
+    // pending 上限：防止一个访客用大量并发请求撑爆内存
+    if (connection.pending.size >= MAX_PENDING_PER_SHARE) {
+      throw new Error('too-many-pending');
     }
 
     const id = connection.nextRequestId;

@@ -37,7 +37,7 @@ describe('授权码兑换（堵第三方漏洞）', () => {
     const verifier = 'test-verifier-abcdefghijklmnopqrstuvwxyz';
     const challenge = pkceChallenge(verifier);
     const { code } = service.issueCode('owner-1', challenge, 'instance-1', 1_000);
-    const result = service.redeem(code, verifier, 2_000);
+    const result = service.redeem(code, verifier, 'instance-1', 2_000);
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.owner.ownerId).toBe('owner-1');
@@ -48,7 +48,7 @@ describe('授权码兑换（堵第三方漏洞）', () => {
   it('credential 的身份来自授权码绑定值，不是调用者自报', () => {
     const verifier = 'v'.repeat(43);
     const { code } = service.issueCode('owner-1', pkceChallenge(verifier), 'instance-1', 1_000);
-    const result = service.redeem(code, verifier, 2_000);
+    const result = service.redeem(code, verifier, 'instance-1', 2_000);
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     const payload = decodeCredential(result.credential);
@@ -60,7 +60,7 @@ describe('授权码兑换（堵第三方漏洞）', () => {
   it('错误的 verifier 兑换失败', () => {
     const verifier = 'correct-verifier';
     const { code } = service.issueCode('owner-1', pkceChallenge(verifier), 'instance-1', 1_000);
-    const result = service.redeem(code, 'wrong-verifier', 2_000);
+    const result = service.redeem(code, 'wrong-verifier', 'instance-1', 2_000);
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.error).toBe('invalid-code-verifier');
@@ -69,28 +69,28 @@ describe('授权码兑换（堵第三方漏洞）', () => {
   it('授权码重放失败（第二次兑换）', () => {
     const verifier = 'v'.repeat(43);
     const { code } = service.issueCode('owner-1', pkceChallenge(verifier), 'instance-1', 1_000);
-    expect(service.redeem(code, verifier, 2_000).ok).toBe(true);
-    const second = service.redeem(code, verifier, 2_000);
+    expect(service.redeem(code, verifier, 'instance-1', 2_000).ok).toBe(true);
+    const second = service.redeem(code, verifier, 'instance-1', 2_000);
     expect(second.ok).toBe(false);
   });
 
   it('过期授权码兑换失败', () => {
     const verifier = 'v'.repeat(43);
     const { code } = service.issueCode('owner-1', pkceChallenge(verifier), 'instance-1', 1_000);
-    expect(service.redeem(code, verifier, 61_000).ok).toBe(false);
+    expect(service.redeem(code, verifier, 'instance-1', 61_000).ok).toBe(false);
   });
 
   it('不存在的授权码兑换失败', () => {
-    expect(service.redeem('nonexistent-code', 'v'.repeat(43), 2_000).ok).toBe(false);
+    expect(service.redeem('nonexistent-code', 'v'.repeat(43), 'instance-1', 2_000).ok).toBe(false);
   });
 
   it('PKCE 错误时授权码已被消费，无法重试', () => {
     const verifier = 'correct';
     const { code } = service.issueCode('owner-1', pkceChallenge(verifier), 'instance-1', 1_000);
     // 先用错误 verifier 尝试
-    expect(service.redeem(code, 'wrong', 2_000).ok).toBe(false);
+    expect(service.redeem(code, 'wrong', 'instance-1', 2_000).ok).toBe(false);
     // 再用正确 verifier 也失败——码已被消费
-    expect(service.redeem(code, verifier, 2_000).ok).toBe(false);
+    expect(service.redeem(code, verifier, 'instance-1', 2_000).ok).toBe(false);
   });
 
   it('PKCE 只接受 S256，不接受 plain', () => {
@@ -98,7 +98,7 @@ describe('授权码兑换（堵第三方漏洞）', () => {
     // 用 plain 方式构造 challenge（即 challenge === verifier）
     const { code } = service.issueCode('owner-1', verifier, 'instance-1', 1_000);
     // 用 plain 兑换应该失败，因为服务端算的是 S256
-    expect(service.redeem(code, verifier, 2_000).ok).toBe(false);
+    expect(service.redeem(code, verifier, 'instance-1', 2_000).ok).toBe(false);
   });
 
   it('owner 不存在时无法签发授权码（外键约束）', () => {
@@ -114,7 +114,7 @@ describe('授权码兑换（堵第三方漏洞）', () => {
     const { code } = service.issueCode('owner-1', pkceChallenge(verifier), 'instance-1', 1_000);
     // 删除 owner 会级联删除授权码，所以兑换失败
     stores.db.prepare('DELETE FROM owners WHERE owner_id = ?').run('owner-1');
-    expect(service.redeem(code, verifier, 2_000).ok).toBe(false);
+    expect(service.redeem(code, verifier, 'instance-1', 2_000).ok).toBe(false);
   });
 });
 
@@ -259,5 +259,27 @@ describe('注册参数解析', () => {
     expect(parsed.allowsFork).toBe(true);
     expect(parsed.allowedSubjectIds).toEqual(original.allowedSubjectIds);
     expect(parsed.capabilities).toEqual(original.capabilities);
+  });
+});
+
+describe('instanceKey 校验（复核发现的问题）', () => {
+  it('错误的 instanceKey 兑换失败', () => {
+    const verifier = 'v'.repeat(43);
+    const { code } = service.issueCode('owner-1', pkceChallenge(verifier), 'instance-A', 1_000);
+    // 用另一个实例的 key 兑换
+    const result = service.redeem(code, verifier, 'instance-B', 2_000);
+    expect(result.ok).toBe(false);
+  });
+
+  it('正确的 instanceKey 兑换成功', () => {
+    const verifier = 'v'.repeat(43);
+    const { code } = service.issueCode('owner-1', pkceChallenge(verifier), 'instance-A', 1_000);
+    expect(service.redeem(code, verifier, 'instance-A', 2_000).ok).toBe(true);
+  });
+
+  it('空 instanceKey 兑换失败', () => {
+    const verifier = 'v'.repeat(43);
+    const { code } = service.issueCode('owner-1', pkceChallenge(verifier), 'instance-A', 1_000);
+    expect(service.redeem(code, verifier, '', 2_000).ok).toBe(false);
   });
 });

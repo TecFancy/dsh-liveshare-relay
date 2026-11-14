@@ -9,6 +9,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { readForm, readJson, sendJson, sendHtml, sendText, BodyTooLargeError } from '../http/index.js';
 import { hashToken, type Stores } from '../store/index.js';
 import { verifyCredential, authenticateCredential } from '../auth/credential.js';
+import { safeEqual } from '../shared/crypto.js';
 import type { OwnerAuthService } from './auth-code.js';
 import type { TunnelManager } from './tunnel.js';
 
@@ -113,7 +114,8 @@ async function handleCredentialRedeem(
     return;
   }
 
-  const result = deps.authService.redeem(code, verifier, deps.now());
+  const instanceKey = typeof record['instanceKey'] === 'string' ? record['instanceKey'] : '';
+  const result = deps.authService.redeem(code, verifier, instanceKey, deps.now());
   if (!result.ok) {
     // `code-replayed` 必须原样返回，owner 据此区分重放和一般失败
     sendJson(res, 400, { error: result.error });
@@ -254,7 +256,13 @@ function handleAudit(req: IncomingMessage, res: ServerResponse, url: URL, deps: 
  * **这是堵住第三方漏洞的关键**：页面本身不签发任何秘密，
  * 只渲染一个表单，提交后由 `POST` 处理（那里要求已登录的 owner session）。
  */
-function handleAuthorizePage(req: IncomingMessage, res: ServerResponse, url: URL, deps: OwnerEndpointDeps): void {
+function handleAuthorizePage(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  deps: OwnerEndpointDeps,
+  csrfToken: string | undefined,
+): void {
   const state = url.searchParams.get('state') ?? '';
   const challenge = url.searchParams.get('code_challenge') ?? '';
   const instance = url.searchParams.get('instance') ?? '';
@@ -263,7 +271,7 @@ function handleAuthorizePage(req: IncomingMessage, res: ServerResponse, url: URL
     sendHtml(res, 400, renderError('Bad authorization request', 'The Harness host sent an incomplete request.'));
     return;
   }
-  sendHtml(res, 200, renderAuthorizePage({ state, challenge, instance, origin }));
+  sendHtml(res, 200, renderAuthorizePage({ state, challenge, instance, origin, csrf: csrfToken ?? '' }));
 }
 
 /**
@@ -277,6 +285,7 @@ async function handleAuthorizeSubmit(
   res: ServerResponse,
   deps: OwnerEndpointDeps,
   sessionOwnerId: string | undefined,
+  csrfToken: string | undefined,
 ): Promise<void> {
   if (sessionOwnerId === undefined) {
     sendHtml(res, 401, renderError('Sign in required', 'Sign in as an owner before authorizing a Harness host.'));
@@ -287,6 +296,12 @@ async function handleAuthorizeSubmit(
     form = await readForm(req, deps.maxBodyBytes);
   } catch {
     sendHtml(res, 400, renderError('Bad request', 'The form could not be read.'));
+    return;
+  }
+  // CSRF 校验：表单必须带上 session 的 CSRF token
+  const presentedCsrf = form['csrf'] ?? '';
+  if (csrfToken === undefined || presentedCsrf === '' || !safeEqual(csrfToken, presentedCsrf)) {
+    sendHtml(res, 403, renderError('Forbidden', 'The form token did not match this session.'));
     return;
   }
   const state = form['state'] ?? '';
@@ -311,7 +326,13 @@ h1{font-size:1.4rem}code{background:#f2f2f2;padding:.1rem .3rem;border-radius:.2
 }
 
 /** 渲染授权页。 */
-function renderAuthorizePage(input: { state: string; challenge: string; instance: string; origin: string }): string {
+function renderAuthorizePage(input: {
+  state: string;
+  challenge: string;
+  instance: string;
+  origin: string;
+  csrf: string;
+}): string {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Authorize DeepSeek Harness</title>
 <style>body{font-family:system-ui,sans-serif;max-width:32rem;margin:8vh auto;padding:0 1.25rem;color:#222}
 h1{font-size:1.4rem}dl{display:grid;grid-template-columns:auto 1fr;gap:.4rem 1rem;font-size:.9rem}
@@ -329,6 +350,7 @@ button{margin-top:1.5rem;padding:.6rem 1.4rem;font-size:1rem;cursor:pointer}</st
   <input type="hidden" name="code_challenge" value="${escapeHtml(input.challenge)}">
   <input type="hidden" name="instance" value="${escapeHtml(input.instance)}">
   <input type="hidden" name="origin" value="${escapeHtml(input.origin)}">
+  <input type="hidden" name="csrf" value="${escapeHtml(input.csrf)}">
   <button type="submit">Authorize</button>
 </form>
 </body></html>`;
@@ -387,6 +409,7 @@ export async function routeOwnerEndpoint(
   url: URL,
   deps: OwnerEndpointDeps,
   sessionOwnerId: string | undefined,
+  csrfToken: string | undefined,
 ): Promise<Handled> {
   const path = url.pathname;
   const method = req.method ?? 'GET';
@@ -406,11 +429,11 @@ export async function routeOwnerEndpoint(
 
   if (path === '/__liveshare/owner-authorize') {
     if (method === 'GET') {
-      handleAuthorizePage(req, res, url, deps);
+      handleAuthorizePage(req, res, url, deps, csrfToken);
       return true;
     }
     if (method === 'POST') {
-      await handleAuthorizeSubmit(req, res, deps, sessionOwnerId);
+      await handleAuthorizeSubmit(req, res, deps, sessionOwnerId, csrfToken);
       return true;
     }
     sendText(res, 405, 'method not allowed');

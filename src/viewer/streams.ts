@@ -49,25 +49,51 @@ export class StreamTracker {
 
   /**
    * 记录一次轮询，刷新空闲计时。
+   *
+   * **必须校验 viewer 归属**：否则一个访客能刷新别人的流的空闲计时，
+   * 让别人的流永不过期。
    * @param shareId - 分享 id。
+   * @param viewerKey - 访客身份键。
    * @param id - 流 id。
    * @param now - 当前时间。
-   * @returns 流是否存在。
+   * @returns 流是否存在且属于该访客。
    */
-  touch(shareId: string, id: number, now: number): boolean {
+  touch(shareId: string, viewerKey: string, id: number, now: number): boolean {
     const stream = this.streams.get(this.keyOf(shareId, id));
     if (stream === undefined) return false;
+    if (stream.viewerKey !== viewerKey) return false;
     stream.lastPolledAt = now;
     return true;
   }
 
   /**
    * 关闭一个流。
+   *
+   * **必须校验 viewer 归属**：否则一个访客能取消别人的流。
    * @param shareId - 分享 id。
+   * @param viewerKey - 访客身份键。
    * @param id - 流 id。
+   * @returns 是否真的关闭了一个属于该访客的流。
    */
-  close(shareId: string, id: number): void {
-    this.streams.delete(this.keyOf(shareId, id));
+  close(shareId: string, viewerKey: string, id: number): boolean {
+    const key = this.keyOf(shareId, id);
+    const stream = this.streams.get(key);
+    if (stream === undefined) return false;
+    if (stream.viewerKey !== viewerKey) return false;
+    this.streams.delete(key);
+    return true;
+  }
+
+  /**
+   * 判断一个流是否属于某个访客。
+   * @param shareId - 分享 id。
+   * @param viewerKey - 访客身份键。
+   * @param id - 流 id。
+   * @returns 是否属于。
+   */
+  owns(shareId: string, viewerKey: string, id: number): boolean {
+    const stream = this.streams.get(this.keyOf(shareId, id));
+    return stream !== undefined && stream.viewerKey === viewerKey;
   }
 
   /**

@@ -67,7 +67,7 @@ export async function handleViewerRpc(
   // 构造转发帧：只保留协议字段，丢弃任何夹带的身份字段
   const forwarded = buildForwardedBody(op, record);
 
-  // 流跟踪：强制空闲 TTL 和并发上限
+  // 流跟踪：强制空闲 TTL、并发上限和 viewer 归属
   const viewerKey = `${actor.providerId}:${actor.tenantId}:${actor.subjectId}`;
   const streamId = typeof record['id'] === 'number' ? record['id'] : 0;
   if (op === 'stream-open') {
@@ -76,12 +76,17 @@ export async function handleViewerRpc(
       return;
     }
   } else if (op === 'stream-next') {
-    if (!deps.streams.touch(shareId, streamId, deps.now())) {
+    // 必须校验归属：否则一个访客能刷新别人的流
+    if (!deps.streams.touch(shareId, viewerKey, streamId, deps.now())) {
       sendJson(res, 404, { error: 'stream-not-found' });
       return;
     }
   } else if (op === 'stream-cancel') {
-    deps.streams.close(shareId, streamId);
+    // 必须校验归属：否则一个访客能取消别人的流
+    if (!deps.streams.close(shareId, viewerKey, streamId)) {
+      sendJson(res, 404, { error: 'stream-not-found' });
+      return;
+    }
   }
 
   try {

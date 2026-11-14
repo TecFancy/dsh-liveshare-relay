@@ -83,7 +83,7 @@ export class OwnerAuthService {
    * @param now - 当前时间。
    * @returns 兑换结果。
    */
-  redeem(code: string, verifier: string, now: number): RedeemResult {
+  redeem(code: string, verifier: string, instanceKey: string, now: number): RedeemResult {
     const consumed = this.authCodes.consume(hashToken(code), now);
     if (consumed.kind === 'replayed') {
       // owner 侧用 `code-replayed` 区分「重放」和「一般失败」，必须原样返回
@@ -97,6 +97,12 @@ export class OwnerAuthService {
     // PKCE 校验：S256 only
     const expected = pkceChallenge(verifier);
     if (!safeEqual(expected, record.challenge)) {
+      return { ok: false, error: 'invalid-code-verifier' };
+    }
+
+    // instanceKey 校验：授权码绑定的是哪个 owner 实例，兑换时必须一致。
+    // 不校验的话，一个实例的授权码能被另一个实例兑换。
+    if (!safeEqual(record.instanceKey, instanceKey)) {
       return { ok: false, error: 'invalid-code-verifier' };
     }
 

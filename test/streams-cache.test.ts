@@ -36,7 +36,7 @@ describe('StreamTracker', () => {
   it('touch 刷新空闲计时', () => {
     const tracker = new StreamTracker(10_000, 8, 64);
     tracker.open('share-1', 'v1', 1, 1_000);
-    tracker.touch('share-1', 1, 9_000);
+    tracker.touch('share-1', 'v1', 1, 9_000);
     // 从 9000 算起还没超时
     expect(tracker.prune(15_000)).toHaveLength(0);
   });
@@ -53,7 +53,7 @@ describe('StreamTracker', () => {
   it('close 移除流', () => {
     const tracker = new StreamTracker(90_000, 8, 64);
     tracker.open('share-1', 'v1', 1, 1_000);
-    tracker.close('share-1', 1);
+    tracker.close('share-1', 'v1', 1);
     expect(tracker.size).toBe(0);
   });
 
@@ -69,7 +69,31 @@ describe('StreamTracker', () => {
 
   it('touch 不存在的流返回 false', () => {
     const tracker = new StreamTracker(90_000, 8, 64);
-    expect(tracker.touch('share-1', 999, 1_000)).toBe(false);
+    expect(tracker.touch('share-1', 'v1', 999, 1_000)).toBe(false);
+  });
+
+  it('touch 别人的流返回 false（防刷新他人空闲计时）', () => {
+    const tracker = new StreamTracker(90_000, 8, 64);
+    tracker.open('share-1', 'viewer-1', 1, 1_000);
+    expect(tracker.touch('share-1', 'viewer-2', 1, 2_000)).toBe(false);
+    expect(tracker.touch('share-1', 'viewer-1', 1, 2_000)).toBe(true);
+  });
+
+  it('close 别人的流返回 false（防取消他人流）', () => {
+    const tracker = new StreamTracker(90_000, 8, 64);
+    tracker.open('share-1', 'viewer-1', 1, 1_000);
+    expect(tracker.close('share-1', 'viewer-2', 1)).toBe(false);
+    expect(tracker.size).toBe(1);
+    expect(tracker.close('share-1', 'viewer-1', 1)).toBe(true);
+    expect(tracker.size).toBe(0);
+  });
+
+  it('owns 判断归属', () => {
+    const tracker = new StreamTracker(90_000, 8, 64);
+    tracker.open('share-1', 'viewer-1', 1, 1_000);
+    expect(tracker.owns('share-1', 'viewer-1', 1)).toBe(true);
+    expect(tracker.owns('share-1', 'viewer-2', 1)).toBe(false);
+    expect(tracker.owns('share-1', 'viewer-1', 999)).toBe(false);
   });
 });
 
@@ -139,5 +163,45 @@ describe('AssetCache', () => {
     cache.set('share-1', 'a', Buffer.alloc(10), 'x', 2_000);
     expect(cache.bytes).toBe(10);
     expect(cache.size).toBe(1);
+  });
+});
+
+describe('AssetCache 边界（复核发现的问题）', () => {
+  it('单条上限大于总量上限时不绕过总量', () => {
+    // 配置：单条允许 1000，但总量只有 100
+    const cache = new AssetCache(100, 1000);
+    cache.set('share-1', 'big', Buffer.alloc(500), 'x', 1_000);
+    // 500 > 100（总量），必须拒绝
+    expect(cache.get('share-1', 'big', 2_000)).toBeUndefined();
+    expect(cache.bytes).toBe(0);
+  });
+
+  it('恰好等于总量上限的条目可以缓存', () => {
+    const cache = new AssetCache(100, 1000);
+    cache.set('share-1', 'exact', Buffer.alloc(100), 'x', 1_000);
+    expect(cache.get('share-1', 'exact', 2_000)).toBeDefined();
+    expect(cache.bytes).toBe(100);
+  });
+});
+
+describe('StreamTracker 配额（复核发现的问题）', () => {
+  it('失败的 open 不占配额', () => {
+    const tracker = new StreamTracker(90_000, 2, 64);
+    // 开满 2 个
+    expect(tracker.open('share-1', 'v1', 1, 1_000)).toBe(true);
+    expect(tracker.open('share-1', 'v1', 2, 1_000)).toBe(true);
+    // 第 3 个失败
+    expect(tracker.open('share-1', 'v1', 3, 1_000)).toBe(false);
+    // 失败的 open 不应留下记录
+    expect(tracker.size).toBe(2);
+    expect(tracker.owns('share-1', 'v1', 3)).toBe(false);
+  });
+
+  it('关闭一个流后可以再开', () => {
+    const tracker = new StreamTracker(90_000, 1, 64);
+    expect(tracker.open('share-1', 'v1', 1, 1_000)).toBe(true);
+    expect(tracker.open('share-1', 'v1', 2, 1_000)).toBe(false);
+    tracker.close('share-1', 'v1', 1);
+    expect(tracker.open('share-1', 'v1', 2, 2_000)).toBe(true);
   });
 });
