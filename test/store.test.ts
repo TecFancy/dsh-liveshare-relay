@@ -299,8 +299,34 @@ describe('ShareStore.claim（并发安全）', () => {
     expect(stores.shares.claim('share-claim', 'owner-2', 2_000)).toBe('owned-by-another');
   });
 
-  it('不存在的分享返回 not-found', () => {
-    expect(stores.shares.claim('nope', 'owner-1', 2_000)).toBe('not-found');
+  it('不存在的分享被 claim 时创建占位记录', () => {
+    // claim 是 owner 首次认领的入口，分享还不存在时创建占位
+    expect(stores.shares.claim('brand-new', 'owner-1', 2_000)).toBe('claimed');
+    const created = stores.shares.get('brand-new');
+    expect(created?.ownerId).toBe('owner-1');
+    expect(created?.stopped).toBe(false);
+  });
+
+  it('claim 创建的占位记录可被后续注册补全', () => {
+    stores.shares.claim('to-fill', 'owner-1', 2_000);
+    stores.shares.create({
+      shareId: 'to-fill',
+      ownerId: 'owner-1',
+      sessionId: 'sess-real',
+      sessionTitle: 'Real Title',
+      accessMode: 'selected',
+      sessionMode: 'write',
+      allowsFork: true,
+      allowedSubjectIds: ['relay:default:v1'],
+      expiresAt: undefined,
+      stopped: false,
+      createdAt: 3_000,
+      accessVersion: 1,
+    });
+    const filled = stores.shares.get('to-fill');
+    expect(filled?.sessionId).toBe('sess-real');
+    expect(filled?.accessMode).toBe('selected');
+    expect(filled?.allowsFork).toBe(true);
   });
 
   it('并发认领只有一个成功，其余 already-owned', () => {

@@ -289,18 +289,27 @@ export class ShareStore {
    * @param now - 当前时间。
    * @returns 认领结果。
    */
-  claim(shareId: string, ownerId: string, now: number): 'claimed' | 'already-owned' | 'owned-by-another' | 'not-found' {
+  claim(shareId: string, ownerId: string, now: number): 'claimed' | 'already-owned' | 'owned-by-another' {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const row = this.db.prepare('SELECT owner_id FROM shares WHERE share_id = ?').get(shareId) as
         | { owner_id: string }
         | undefined;
       if (row === undefined) {
-        this.db.exec('ROLLBACK');
-        return 'not-found';
+        // 分享还不存在：这是 owner 首次 claim，创建一条占位记录。
+        // 真正的注册信息（sessionId 等）由 WebSocket 注册时补全。
+        this.db
+          .prepare(
+            `INSERT INTO shares (share_id, owner_id, session_id, session_title, access_mode, session_mode,
+               allows_fork, allowed_subject_ids, expires_at, stopped, created_at, access_version)
+             VALUES (?, ?, '', '', 'open', 'view', 0, '[]', NULL, 0, ?, 1)`,
+          )
+          .run(shareId, ownerId, now);
+        this.db.exec('COMMIT');
+        return 'claimed';
       }
       if (row.owner_id === ownerId) {
-        this.db.exec('ROLLBACK');
+        this.db.exec('COMMIT');
         return 'already-owned';
       }
       // 分享已属于另一个 owner——拒绝，不覆盖

@@ -5,12 +5,13 @@
 import { createServer, type Server } from 'node:http';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { loadConfig, ConfigError, type RelayConfig } from './config/index.js';
-import { openStores, type Stores } from './store/index.js';
+import { openStores, hashToken, type Stores } from './store/index.js';
 import { loadUsers, UserDirectory, UsersFileError } from './auth/users.js';
 import { SessionService } from './auth/session.js';
 import { RateLimiter } from './auth/rate-limit.js';
 import { sendJson, sendText, requestUrl } from './http/index.js';
 import { OwnerAuthService } from './owner/auth-code.js';
+import { authenticateCredential } from './auth/credential.js';
 import { TunnelManager } from './owner/tunnel.js';
 import { parseRegistration, RegistrationRejected } from './owner/registration.js';
 import { routeOwnerEndpoint, type OwnerEndpointDeps } from './owner/endpoints.js';
@@ -132,12 +133,49 @@ export function createRelay(config: RelayConfig): Relay {
       return;
     }
 
+    // owner credential 必须有效——否则任何人都能用任意 Bearer 注册隧道
+    const credentialHeader = req.headers['x-liveshare-owner-credential'];
+    const credential = (Array.isArray(credentialHeader) ? credentialHeader[0] : credentialHeader) ?? '';
+    const authResult = authenticateCredential(credential, config.signingSecret, stores.owners, hashToken, now());
+    if (!authResult.ok) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    // 分享归属校验：这个 owner 必须拥有该分享
+    const existingShare = stores.shares.get(registration.shareId);
+    if (existingShare !== undefined && existingShare.ownerId !== authResult.ownerId) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
     wss.handleUpgrade(req, socket, head, (ws: WebSocket) => {
       tunnel.register(ws, registration, gatewayToken);
+      // 注册时补全分享记录（claim 可能只创建了占位）
+      const owner = stores.owners.get(authResult.ownerId);
+      if (owner !== undefined) {
+        stores.shares.create({
+          shareId: registration.shareId,
+          ownerId: authResult.ownerId,
+          sessionId: registration.sessionId,
+          sessionTitle: registration.sessionTitle,
+          accessMode: registration.accessMode,
+          sessionMode: registration.sessionMode,
+          allowsFork: registration.allowsFork,
+          allowedSubjectIds: registration.allowedSubjectIds,
+          expiresAt: registration.expiresAt === undefined ? undefined : Date.parse(registration.expiresAt),
+          stopped: false,
+          createdAt: now(),
+          accessVersion: 1,
+        });
+      }
       stores.audit.record({
         at: now(),
         event: 'owner.registered',
         shareId: registration.shareId,
+        ownerId: authResult.ownerId,
         outcome: 'ok',
         detail: `session=${registration.sessionId}`,
       });

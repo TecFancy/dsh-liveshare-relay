@@ -134,9 +134,19 @@ function handleRequests(req: IncomingMessage, res: ServerResponse, url: URL, dep
     sendJson(res, 404, { error: 'share-not-found' });
     return;
   }
+  // owner credential 必须有效，且分享必须属于该 owner
+  const ownerId = authenticateOwner(ownerCredentialOf(req), deps);
+  if (ownerId === undefined) {
+    sendJson(res, 401, { error: 'owner-credential-required' });
+    return;
+  }
   const share = deps.stores.shares.get(shareId);
   if (share === undefined) {
     sendJson(res, 404, { error: 'share-not-found' });
+    return;
+  }
+  if (share.ownerId !== ownerId) {
+    sendJson(res, 403, { error: 'not-share-owner' });
     return;
   }
   if (share.stopped) {
@@ -179,10 +189,6 @@ function handleClaim(req: IncomingMessage, res: ServerResponse, url: URL, deps: 
   }
   // 原子 claim：并发下只有一个成功，且不会覆盖他人归属
   const outcome = deps.stores.shares.claim(shareId, ownerId, deps.now());
-  if (outcome === 'not-found') {
-    sendJson(res, 404, { error: 'share-not-found' });
-    return;
-  }
   if (outcome === 'owned-by-another') {
     sendJson(res, 403, { error: 'share-owned-by-another-owner' });
     return;
