@@ -127,6 +127,7 @@ export async function handleViewerPage(
   req: IncomingMessage,
   res: ServerResponse,
   shareId: string,
+  sessionId: string,
   actor: { providerId: string; tenantId: string; subjectId: string },
   deps: ViewerPageDeps,
 ): Promise<void> {
@@ -139,7 +140,8 @@ export async function handleViewerPage(
   const carrierOptions: ViewerCarrierOptions = {
     basePath: deps.basePath,
     shareId,
-    sessionId: '',
+    // sessionId 来自 owner 的注册信息，页面用它打开正确的会话
+    sessionId,
     readTimeoutMs: deps.readTimeoutMs,
   };
   const carrier = viewerCarrierScript(carrierOptions);

@@ -255,7 +255,9 @@ export function createRelay(config: RelayConfig): Relay {
     const pageDeps = { tunnel, basePath: '', readTimeoutMs: 25_000 };
 
     if (path === '/' || path === '/index.html') {
-      await handleViewerPage(req, res, shareId, actor, pageDeps);
+      // sessionId 从 owner 的注册信息取，页面用它打开正确的会话
+      const registration = tunnel.registrationOf(shareId);
+      await handleViewerPage(req, res, shareId, registration?.sessionId ?? '', actor, pageDeps);
       return true;
     }
 
