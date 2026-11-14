@@ -1,0 +1,28 @@
+{
+  "name": "dsh-liveshare-relay",
+  "version": "0.1.0",
+  "description": "Self-hosted relay for DeepSeek Harness LiveShare sessions: owner authentication, per-share ACL, and opaque request forwarding",
+  "type": "module",
+  "license": "MIT",
+  "private": true,
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "type-check": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "start": "node lib/main.js"
+  },
+  "dependencies": {
+    "@deepseek-ai/dsh-experimental-liveshare-protocol": "0.2.2-rc.2",
+    "ws": "^8.18.3"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/ws": "^8.18.0",
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0"
+  }
+}

@@ -1,0 +1,543 @@
+/**
+ * SQLite 存储层：schema、migration、以及各表的读写。
+ *
+ * 设计要点：
+ * - 所有授权码、session、credential 只存哈希，不存明文。
+ * - 授权码消费和 share claim 都在事务里，保证原子性。
+ * - 外键开启，删除 owner 时级联清理它的分享。
+ */
+
+import { DatabaseSync } from 'node:sqlite';
+import { createHash } from 'node:crypto';
+
+/** 当前 schema 版本。每次改表结构都要 +1 并加一段 migration。 */
+const SCHEMA_VERSION = 1;
+
+/** 一个 owner 的持久化记录。 */
+export interface OwnerRecord {
+  readonly ownerId: string;
+  readonly subjectId: string;
+  readonly displayName: string;
+  readonly providerId: string;
+  readonly tenantId: string;
+}
+
+/** 一个 owner credential 的持久化记录（只存哈希）。 */
+export interface OwnerCredentialRecord {
+  readonly credentialHash: string;
+  readonly ownerId: string;
+  readonly expiresAt: number;
+  readonly revoked: boolean;
+}
+
+/** 一个分享的持久化记录。 */
+export interface ShareRecord {
+  readonly shareId: string;
+  readonly ownerId: string;
+  readonly sessionId: string;
+  readonly sessionTitle: string;
+  readonly accessMode: 'open' | 'selected';
+  readonly sessionMode: 'view' | 'write';
+  readonly allowsFork: boolean;
+  readonly allowedSubjectIds: readonly string[];
+  readonly expiresAt: number | undefined;
+  readonly stopped: boolean;
+  readonly createdAt: number;
+  /** ACL 版本，每次变更 +1，用于 owner 侧判断快照是否过期。 */
+  readonly accessVersion: number;
+}
+
+/** 一个 Web session 的持久化记录（只存哈希）。 */
+export interface SessionRecord {
+  readonly sessionHash: string;
+  readonly userId: string;
+  readonly scope: 'owner' | 'viewer';
+  readonly csrfToken: string;
+  readonly expiresAt: number;
+}
+
+/** 一个 owner 授权码的持久化记录（只存哈希）。 */
+export interface AuthCodeRecord {
+  readonly codeHash: string;
+  readonly ownerId: string;
+  readonly challenge: string;
+  readonly instanceKey: string;
+  readonly expiresAt: number;
+  readonly usedAt: number | undefined;
+}
+
+/** 把明文 token 哈希成存储用的键。 */
+export function hashToken(token: string): string {
+  return createHash('sha256').update(token, 'utf8').digest('hex');
+}
+
+/**
+ * 打开数据库并执行 migration。
+ * @param path - 数据库文件路径，`':memory:'` 用于测试。
+ * @returns 已就绪的数据库句柄。
+ */
+export function openDatabase(path: string): DatabaseSync {
+  const db = new DatabaseSync(path);
+  db.exec('PRAGMA journal_mode = WAL');
+  db.exec('PRAGMA foreign_keys = ON');
+  db.exec('PRAGMA busy_timeout = 5000');
+  migrate(db);
+  return db;
+}
+
+function migrate(db: DatabaseSync): void {
+  const row = db.prepare('PRAGMA user_version').get() as { user_version: number } | undefined;
+  const current = row?.user_version ?? 0;
+  if (current >= SCHEMA_VERSION) return;
+
+  if (current < 1) {
+    db.exec(`
+      CREATE TABLE owners (
+        owner_id    TEXT PRIMARY KEY,
+        subject_id  TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        provider_id TEXT NOT NULL,
+        tenant_id   TEXT NOT NULL
+      );
+
+      CREATE TABLE owner_credentials (
+        credential_hash TEXT PRIMARY KEY,
+        owner_id        TEXT NOT NULL REFERENCES owners(owner_id) ON DELETE CASCADE,
+        expires_at      INTEGER NOT NULL,
+        revoked         INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX idx_owner_credentials_owner ON owner_credentials(owner_id);
+
+      CREATE TABLE owner_auth_codes (
+        code_hash    TEXT PRIMARY KEY,
+        owner_id     TEXT NOT NULL REFERENCES owners(owner_id) ON DELETE CASCADE,
+        challenge    TEXT NOT NULL,
+        instance_key TEXT NOT NULL,
+        expires_at   INTEGER NOT NULL,
+        used_at      INTEGER
+      );
+
+      CREATE TABLE web_sessions (
+        session_hash TEXT PRIMARY KEY,
+        user_id      TEXT NOT NULL,
+        scope        TEXT NOT NULL CHECK (scope IN ('owner', 'viewer')),
+        csrf_token   TEXT NOT NULL,
+        expires_at   INTEGER NOT NULL
+      );
+      CREATE INDEX idx_web_sessions_user ON web_sessions(user_id);
+
+      CREATE TABLE shares (
+        share_id            TEXT PRIMARY KEY,
+        owner_id            TEXT NOT NULL REFERENCES owners(owner_id) ON DELETE CASCADE,
+        session_id          TEXT NOT NULL,
+        session_title       TEXT NOT NULL,
+        access_mode         TEXT NOT NULL CHECK (access_mode IN ('open', 'selected')),
+        session_mode        TEXT NOT NULL CHECK (session_mode IN ('view', 'write')),
+        allows_fork         INTEGER NOT NULL DEFAULT 0,
+        allowed_subject_ids TEXT NOT NULL DEFAULT '[]',
+        expires_at          INTEGER,
+        stopped             INTEGER NOT NULL DEFAULT 0,
+        created_at          INTEGER NOT NULL,
+        access_version      INTEGER NOT NULL DEFAULT 1
+      );
+      CREATE INDEX idx_shares_owner ON shares(owner_id);
+
+      CREATE TABLE audit_events (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        at         INTEGER NOT NULL,
+        event      TEXT NOT NULL,
+        owner_id   TEXT,
+        share_id   TEXT,
+        actor_key  TEXT,
+        outcome    TEXT NOT NULL,
+        detail     TEXT
+      );
+      CREATE INDEX idx_audit_owner ON audit_events(owner_id, at);
+      CREATE INDEX idx_audit_share ON audit_events(share_id, at);
+    `);
+  }
+
+  db.exec(`PRAGMA user_version = ${String(SCHEMA_VERSION)}`);
+}
+
+/** 把数据库行转成 `ShareRecord`。 */
+function toShareRecord(row: Record<string, unknown>): ShareRecord {
+  return {
+    shareId: String(row['share_id']),
+    ownerId: String(row['owner_id']),
+    sessionId: String(row['session_id']),
+    sessionTitle: String(row['session_title']),
+    accessMode: row['access_mode'] === 'selected' ? 'selected' : 'open',
+    sessionMode: row['session_mode'] === 'write' ? 'write' : 'view',
+    allowsFork: Number(row['allows_fork']) === 1,
+    allowedSubjectIds: JSON.parse(String(row['allowed_subject_ids'])) as string[],
+    expiresAt: row['expires_at'] === null ? undefined : Number(row['expires_at']),
+    stopped: Number(row['stopped']) === 1,
+    createdAt: Number(row['created_at']),
+    accessVersion: Number(row['access_version']),
+  };
+}
+
+/** 分享表的读写。 */
+export class ShareStore {
+  constructor(private readonly db: DatabaseSync) {}
+
+  /**
+   * 创建一个分享并绑定到 owner。
+   *
+   * 如果 shareId 已存在且属于另一个 owner，抛错而不是覆盖——这是防「抢占他人分享」的关键。
+   * @param record - 分享记录。
+   * @throws {Error} shareId 已被其他 owner 占用时。
+   */
+  create(record: ShareRecord): void {
+    const existing = this.get(record.shareId);
+    if (existing !== undefined) {
+      if (existing.ownerId !== record.ownerId) {
+        throw new Error(`share ${record.shareId} already belongs to another owner`);
+      }
+      // 同一 owner 重复创建视为更新（owner 重连场景）。
+      this.update(record);
+      return;
+    }
+    this.db
+      .prepare(
+        `INSERT INTO shares (share_id, owner_id, session_id, session_title, access_mode, session_mode,
+           allows_fork, allowed_subject_ids, expires_at, stopped, created_at, access_version)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        record.shareId,
+        record.ownerId,
+        record.sessionId,
+        record.sessionTitle,
+        record.accessMode,
+        record.sessionMode,
+        record.allowsFork ? 1 : 0,
+        JSON.stringify(record.allowedSubjectIds),
+        record.expiresAt ?? null,
+        record.stopped ? 1 : 0,
+        record.createdAt,
+        record.accessVersion,
+      );
+  }
+
+  /** 更新一个已存在的分享，ACL 版本 +1。 */
+  update(record: ShareRecord): void {
+    this.db
+      .prepare(
+        `UPDATE shares SET session_id = ?, session_title = ?, access_mode = ?, session_mode = ?,
+           allows_fork = ?, allowed_subject_ids = ?, expires_at = ?, stopped = ?,
+           access_version = access_version + 1
+         WHERE share_id = ? AND owner_id = ?`,
+      )
+      .run(
+        record.sessionId,
+        record.sessionTitle,
+        record.accessMode,
+        record.sessionMode,
+        record.allowsFork ? 1 : 0,
+        JSON.stringify(record.allowedSubjectIds),
+        record.expiresAt ?? null,
+        record.stopped ? 1 : 0,
+        record.shareId,
+        record.ownerId,
+      );
+  }
+
+  /** 按 shareId 读取。 */
+  get(shareId: string): ShareRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM shares WHERE share_id = ?').get(shareId) as
+      | Record<string, unknown>
+      | undefined;
+    return row === undefined ? undefined : toShareRecord(row);
+  }
+
+  /** 列出某个 owner 的全部分享。 */
+  listByOwner(ownerId: string): ShareRecord[] {
+    const rows = this.db.prepare('SELECT * FROM shares WHERE owner_id = ? ORDER BY created_at DESC').all(ownerId) as Record<
+      string,
+      unknown
+    >[];
+    return rows.map(toShareRecord);
+  }
+
+  /** 列出全部未停止的分享（启动恢复用）。 */
+  listActive(): ShareRecord[] {
+    const rows = this.db.prepare('SELECT * FROM shares WHERE stopped = 0').all() as Record<string, unknown>[];
+    return rows.map(toShareRecord);
+  }
+
+  /**
+   * 停止一个分享。
+   * @param shareId - 分享 id。
+   * @param ownerId - 要求匹配的 owner，防止越权停止。
+   * @returns 是否真的停止了一个存在的分享。
+   */
+  stop(shareId: string, ownerId: string): boolean {
+    const result = this.db
+      .prepare('UPDATE shares SET stopped = 1, access_version = access_version + 1 WHERE share_id = ? AND owner_id = ? AND stopped = 0')
+      .run(shareId, ownerId);
+    return Number(result.changes) > 0;
+  }
+
+  /** 判断一个分享是否仍然可服务（未停止、未过期）。 */
+  isServable(shareId: string, now: number): boolean {
+    const share = this.get(shareId);
+    if (share === undefined) return false;
+    if (share.stopped) return false;
+    if (share.expiresAt !== undefined && share.expiresAt <= now) return false;
+    return true;
+  }
+}
+
+/** owner 与 credential 的读写。 */
+export class OwnerStore {
+  constructor(private readonly db: DatabaseSync) {}
+
+  /** 插入或更新一个 owner。 */
+  upsert(record: OwnerRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO owners (owner_id, subject_id, display_name, provider_id, tenant_id)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(owner_id) DO UPDATE SET
+           subject_id = excluded.subject_id,
+           display_name = excluded.display_name,
+           provider_id = excluded.provider_id,
+           tenant_id = excluded.tenant_id`,
+      )
+      .run(record.ownerId, record.subjectId, record.displayName, record.providerId, record.tenantId);
+  }
+
+  /** 按 ownerId 读取。 */
+  get(ownerId: string): OwnerRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM owners WHERE owner_id = ?').get(ownerId) as
+      | Record<string, unknown>
+      | undefined;
+    if (row === undefined) return undefined;
+    return {
+      ownerId: String(row['owner_id']),
+      subjectId: String(row['subject_id']),
+      displayName: String(row['display_name']),
+      providerId: String(row['provider_id']),
+      tenantId: String(row['tenant_id']),
+    };
+  }
+
+  /** 保存一个 credential 的哈希。 */
+  saveCredential(record: OwnerCredentialRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO owner_credentials (credential_hash, owner_id, expires_at, revoked)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(credential_hash) DO UPDATE SET
+           expires_at = excluded.expires_at,
+           revoked = excluded.revoked`,
+      )
+      .run(record.credentialHash, record.ownerId, record.expiresAt, record.revoked ? 1 : 0);
+  }
+
+  /**
+   * 校验一个 credential 哈希是否有效。
+   * @param credentialHash - 明文 credential 的哈希。
+   * @param now - 当前时间。
+   * @returns 有效的记录，或 undefined。
+   */
+  verifyCredential(credentialHash: string, now: number): OwnerCredentialRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM owner_credentials WHERE credential_hash = ?').get(credentialHash) as
+      | Record<string, unknown>
+      | undefined;
+    if (row === undefined) return undefined;
+    const record: OwnerCredentialRecord = {
+      credentialHash: String(row['credential_hash']),
+      ownerId: String(row['owner_id']),
+      expiresAt: Number(row['expires_at']),
+      revoked: Number(row['revoked']) === 1,
+    };
+    if (record.revoked) return undefined;
+    if (record.expiresAt <= now) return undefined;
+    return record;
+  }
+
+  /** 撤销一个 credential。 */
+  revokeCredential(credentialHash: string): void {
+    this.db.prepare('UPDATE owner_credentials SET revoked = 1 WHERE credential_hash = ?').run(credentialHash);
+  }
+}
+
+/** 授权码的读写。 */
+export class AuthCodeStore {
+  constructor(private readonly db: DatabaseSync) {}
+
+  /** 保存一个授权码的哈希。 */
+  save(record: AuthCodeRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO owner_auth_codes (code_hash, owner_id, challenge, instance_key, expires_at, used_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(record.codeHash, record.ownerId, record.challenge, record.instanceKey, record.expiresAt, record.usedAt ?? null);
+  }
+
+  /**
+   * 原子消费一个授权码。
+   *
+   * 在一个事务里「读取 → 校验 → 标记已用」，保证同一个码只能被兑换一次。
+   * 这是防重放的核心，不能用「先查再改」两步实现。
+   * @param codeHash - 授权码哈希。
+   * @param now - 当前时间。
+   * @returns 消费成功时的记录，或 undefined 表示无效/过期/已用。
+   */
+  consume(codeHash: string, now: number): AuthCodeRecord | undefined {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.db.prepare('SELECT * FROM owner_auth_codes WHERE code_hash = ?').get(codeHash) as
+        | Record<string, unknown>
+        | undefined;
+      if (row === undefined) {
+        this.db.exec('ROLLBACK');
+        return undefined;
+      }
+      const record: AuthCodeRecord = {
+        codeHash: String(row['code_hash']),
+        ownerId: String(row['owner_id']),
+        challenge: String(row['challenge']),
+        instanceKey: String(row['instance_key']),
+        expiresAt: Number(row['expires_at']),
+        usedAt: row['used_at'] === null ? undefined : Number(row['used_at']),
+      };
+      if (record.usedAt !== undefined || record.expiresAt <= now) {
+        this.db.exec('ROLLBACK');
+        return undefined;
+      }
+      this.db.prepare('UPDATE owner_auth_codes SET used_at = ? WHERE code_hash = ?').run(now, codeHash);
+      this.db.exec('COMMIT');
+      return record;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  /** 清理过期或已用的授权码。 */
+  prune(now: number): void {
+    this.db.prepare('DELETE FROM owner_auth_codes WHERE expires_at <= ? OR used_at IS NOT NULL').run(now);
+  }
+}
+
+/** Web session 的读写。 */
+export class SessionStore {
+  constructor(private readonly db: DatabaseSync) {}
+
+  /** 保存一个 session 的哈希。 */
+  save(record: SessionRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO web_sessions (session_hash, user_id, scope, csrf_token, expires_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(record.sessionHash, record.userId, record.scope, record.csrfToken, record.expiresAt);
+  }
+
+  /** 按哈希读取一个未过期的 session。 */
+  get(sessionHash: string, now: number): SessionRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM web_sessions WHERE session_hash = ?').get(sessionHash) as
+      | Record<string, unknown>
+      | undefined;
+    if (row === undefined) return undefined;
+    const record: SessionRecord = {
+      sessionHash: String(row['session_hash']),
+      userId: String(row['user_id']),
+      scope: row['scope'] === 'owner' ? 'owner' : 'viewer',
+      csrfToken: String(row['csrf_token']),
+      expiresAt: Number(row['expires_at']),
+    };
+    if (record.expiresAt <= now) return undefined;
+    return record;
+  }
+
+  /** 删除一个 session（登出）。 */
+  delete(sessionHash: string): void {
+    this.db.prepare('DELETE FROM web_sessions WHERE session_hash = ?').run(sessionHash);
+  }
+
+  /** 删除某个用户的全部 session（禁用用户时）。 */
+  deleteByUser(userId: string): void {
+    this.db.prepare('DELETE FROM web_sessions WHERE user_id = ?').run(userId);
+  }
+
+  /** 清理过期 session。 */
+  prune(now: number): void {
+    this.db.prepare('DELETE FROM web_sessions WHERE expires_at <= ?').run(now);
+  }
+}
+
+/** 审计日志。 */
+export class AuditStore {
+  constructor(private readonly db: DatabaseSync) {}
+
+  /** 追加一条审计事件。 */
+  record(event: {
+    at: number;
+    event: string;
+    ownerId?: string;
+    shareId?: string;
+    actorKey?: string;
+    outcome: string;
+    detail?: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO audit_events (at, event, owner_id, share_id, actor_key, outcome, detail)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        event.at,
+        event.event,
+        event.ownerId ?? null,
+        event.shareId ?? null,
+        event.actorKey ?? null,
+        event.outcome,
+        event.detail ?? null,
+      );
+  }
+
+  /** 读取某个分享的审计事件。 */
+  listByShare(shareId: string, limit = 100): Record<string, unknown>[] {
+    return this.db
+      .prepare('SELECT * FROM audit_events WHERE share_id = ? ORDER BY at DESC LIMIT ?')
+      .all(shareId, limit) as Record<string, unknown>[];
+  }
+
+  /** 清理超过保留期的审计事件。 */
+  prune(before: number): void {
+    this.db.prepare('DELETE FROM audit_events WHERE at < ?').run(before);
+  }
+}
+
+/** 一个 Relay 实例的全部存储句柄。 */
+export interface Stores {
+  readonly db: DatabaseSync;
+  readonly shares: ShareStore;
+  readonly owners: OwnerStore;
+  readonly authCodes: AuthCodeStore;
+  readonly sessions: SessionStore;
+  readonly audit: AuditStore;
+}
+
+/**
+ * 打开全部存储。
+ * @param path - 数据库路径。
+ * @returns 存储句柄集合。
+ */
+export function openStores(path: string): Stores {
+  const db = openDatabase(path);
+  return {
+    db,
+    shares: new ShareStore(db),
+    owners: new OwnerStore(db),
+    authCodes: new AuthCodeStore(db),
+    sessions: new SessionStore(db),
+    audit: new AuditStore(db),
+  };
+}

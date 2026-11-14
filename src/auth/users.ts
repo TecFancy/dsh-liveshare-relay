@@ -1,0 +1,236 @@
+/**
+ * 用户目录：读取 users.yaml，校验密码。
+ *
+ * 复用 auth-gate 的 users.yaml 格式和 scrypt 参数，但**不共享运行时文件**——
+ * relay 有自己的用户库，因为它的授权模型（owner/viewer 角色）和 auth-gate
+ * 的「过门即全权限」不同。
+ */
+
+import { readFileSync } from 'node:fs';
+import { scrypt, timingSafeEqual, randomBytes, type ScryptOptions } from 'node:crypto';
+
+/**
+ * scrypt 的 Promise 包装。
+ *
+ * 不用 `promisify(scrypt)`：它的类型签名只接受三个参数，丢掉 options，
+ * 导致 N/r/p 参数无法传入。这里显式包装。
+ */
+function scryptAsync(password: string, salt: Buffer, keylen: number, options: ScryptOptions): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    scrypt(password, salt, keylen, options, (error, derived) => {
+      if (error !== null) reject(error);
+      else resolve(derived);
+    });
+  });
+}
+
+/** scrypt 参数，与 auth-gate 保持一致。 */
+const SCRYPT_N = 16_384;
+const SCRYPT_R = 8;
+const SCRYPT_P = 1;
+const SCRYPT_KEYLEN = 64;
+
+/** 一个用户的角色。 */
+export type UserRole = 'owner' | 'viewer';
+
+/** 用户目录里的一个用户。 */
+export interface UserRecord {
+  readonly userId: string;
+  readonly subjectId: string;
+  readonly displayName: string;
+  readonly roles: readonly UserRole[];
+  /** scrypt 哈希，格式 `scrypt$<salt-base64url>$<hash-base64url>`。 */
+  readonly passwordHash: string;
+}
+
+/** 用户目录加载失败。 */
+export class UsersFileError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'UsersFileError';
+  }
+}
+
+/**
+ * 解析一行 `key: value` 的极简 YAML 子集。
+ *
+ * 不引入 YAML 库是刻意的：users.yaml 的结构是固定的，一个完整 YAML 解析器
+ * 会带来不必要的攻击面（锚点展开、别名循环等）。这里只支持需要的子集，
+ * 遇到不认识的语法直接报错而不是猜。
+ */
+function parseUsersYaml(text: string): UserRecord[] {
+  const users: UserRecord[] = [];
+  // 解析中的可变形状：UserRecord 的字段是 readonly，这里用独立的可变类型累积。
+  interface Draft {
+    userId?: string;
+    subjectId?: string;
+    displayName?: string;
+    passwordHash?: string;
+    roles?: string[];
+  }
+  let current: Draft = {};
+  let inUsers = false;
+  let inRoles = false;
+
+  const flush = (): void => {
+    if (current.userId === undefined) return;
+    if (current.passwordHash === undefined) {
+      throw new UsersFileError(`user ${current.userId} has no password hash`);
+    }
+    const roles = (current.roles ?? []).filter((r): r is UserRole => r === 'owner' || r === 'viewer');
+    if (roles.length === 0) {
+      throw new UsersFileError(`user ${current.userId} has no valid role (owner or viewer)`);
+    }
+    users.push({
+      userId: current.userId,
+      subjectId: current.subjectId ?? current.userId,
+      displayName: current.displayName ?? current.userId,
+      roles,
+      passwordHash: current.passwordHash,
+    });
+    current = {};
+  };
+
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.replace(/\r$/u, '');
+    if (line.trim() === '' || line.trimStart().startsWith('#')) continue;
+    const indent = line.length - line.trimStart().length;
+    const trimmed = line.trim();
+
+    if (indent === 0) {
+      inRoles = false;
+      if (trimmed === 'users:') {
+        inUsers = true;
+        continue;
+      }
+      throw new UsersFileError(`unexpected top-level key: ${trimmed}`);
+    }
+    if (!inUsers) continue;
+
+    // 用户 id 行：两个空格缩进 + `id:`
+    if (indent === 2 && trimmed.endsWith(':')) {
+      flush();
+      current = { userId: trimmed.slice(0, -1) };
+      continue;
+    }
+    // 用户属性：四个空格缩进
+    if (indent === 4) {
+      const colon = trimmed.indexOf(':');
+      if (colon === -1) throw new UsersFileError(`malformed line: ${trimmed}`);
+      const key = trimmed.slice(0, colon).trim();
+      const value = trimmed.slice(colon + 1).trim();
+      if (key === 'roles') {
+        inRoles = true;
+        current.roles = [];
+        continue;
+      }
+      inRoles = false;
+      if (key === 'subjectId') current.subjectId = value;
+      else if (key === 'displayName') current.displayName = value;
+      else if (key === 'password') current.passwordHash = value;
+      else throw new UsersFileError(`unknown user field: ${key}`);
+      continue;
+    }
+    // 角色列表项：六个空格缩进 + `- owner`
+    if (indent === 6 && inRoles && trimmed.startsWith('- ')) {
+      current.roles?.push(trimmed.slice(2).trim());
+      continue;
+    }
+    throw new UsersFileError(`unexpected indentation at: ${trimmed}`);
+  }
+  flush();
+  return users;
+}
+
+/**
+ * 加载用户目录。
+ * @param path - users.yaml 路径。
+ * @returns 用户列表。
+ * @throws {UsersFileError} 文件不可读或格式非法。
+ */
+export function loadUsers(path: string): UserRecord[] {
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch (error) {
+    throw new UsersFileError(`cannot read users file ${path}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const users = parseUsersYaml(text);
+  if (users.length === 0) {
+    throw new UsersFileError(`users file ${path} defines no users`);
+  }
+  const ids = new Set<string>();
+  for (const user of users) {
+    if (ids.has(user.userId)) throw new UsersFileError(`duplicate user id: ${user.userId}`);
+    ids.add(user.userId);
+  }
+  return users;
+}
+
+/**
+ * 生成一个 scrypt 密码哈希。
+ * @param password - 明文密码。
+ * @returns `scrypt$<salt>$<hash>` 格式的字符串。
+ */
+export async function hashPassword(password: string): Promise<string> {
+  const salt = randomBytes(16);
+  const derived = (await scryptAsync(password, salt, SCRYPT_KEYLEN, {
+    N: SCRYPT_N,
+    r: SCRYPT_R,
+    p: SCRYPT_P,
+  })) as Buffer;
+  return `scrypt$${salt.toString('base64url')}$${derived.toString('base64url')}`;
+}
+
+/**
+ * 校验密码。
+ *
+ * 任何解析失败都返回 false，不抛错——调用方不应该能从异常里区分
+ * 「用户不存在」和「密码错误」。
+ * @param password - 明文密码。
+ * @param stored - 存储的哈希。
+ * @returns 是否匹配。
+ */
+export async function verifyPassword(password: string, stored: string): Promise<boolean> {
+  const parts = stored.split('$');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const salt = Buffer.from(parts[1] ?? '', 'base64url');
+  const expected = Buffer.from(parts[2] ?? '', 'base64url');
+  if (salt.length === 0 || expected.length === 0) return false;
+  let derived: Buffer;
+  try {
+    derived = (await scryptAsync(password, salt, expected.length, {
+      N: SCRYPT_N,
+      r: SCRYPT_R,
+      p: SCRYPT_P,
+    })) as Buffer;
+  } catch {
+    return false;
+  }
+  if (derived.length !== expected.length) return false;
+  return timingSafeEqual(derived, expected);
+}
+
+/** 用户目录的查询接口。 */
+export class UserDirectory {
+  private readonly byId: Map<string, UserRecord>;
+
+  constructor(users: readonly UserRecord[]) {
+    this.byId = new Map(users.map((user) => [user.userId, user]));
+  }
+
+  /** 按 id 查找。 */
+  find(userId: string): UserRecord | undefined {
+    return this.byId.get(userId);
+  }
+
+  /** 判断用户是否有某个角色。 */
+  hasRole(userId: string, role: UserRole): boolean {
+    return this.byId.get(userId)?.roles.includes(role) ?? false;
+  }
+
+  /** 全部用户。 */
+  all(): UserRecord[] {
+    return [...this.byId.values()];
+  }
+}
