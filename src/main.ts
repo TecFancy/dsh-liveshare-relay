@@ -15,6 +15,11 @@ import { TunnelManager } from './owner/tunnel.js';
 import { parseRegistration, RegistrationRejected } from './owner/registration.js';
 import { routeOwnerEndpoint, type OwnerEndpointDeps } from './owner/endpoints.js';
 import { currentOwnerId, ensureOwnerRecord, handleLoginPage, handleLoginSubmit, handleLogout, type LoginDeps } from './owner/login.js';
+import { handleViewerPage, handleViewerAsset } from './viewer/page.js';
+import { handleViewerRpc } from './viewer/rpc.js';
+import { checkAccess, statusForReason } from './viewer/access.js';
+import { handleViewerLoginPage, handleViewerLoginSubmit, type ViewerLoginDeps } from './viewer/login.js';
+import { COOKIE_NAMES, readCookie } from './auth/session.js';
 
 /** 运行中的 Relay 实例。 */
 export interface Relay {
@@ -50,6 +55,15 @@ export function createRelay(config: RelayConfig): Relay {
   const now = (): number => Date.now();
 
   const loginDeps: LoginDeps = {
+    users,
+    sessions,
+    limiter: loginLimiter,
+    trustProxy: config.trustProxy,
+    publicUrl: config.publicUrl,
+    now,
+  };
+
+  const viewerLoginDeps: ViewerLoginDeps = {
     users,
     sessions,
     limiter: loginLimiter,
@@ -156,6 +170,20 @@ export function createRelay(config: RelayConfig): Relay {
       return;
     }
 
+    // viewer 登录
+    if (path === '/__liveshare/viewer-login') {
+      if (req.method === 'GET') {
+        handleViewerLoginPage(req, res, url, viewerLoginDeps);
+        return;
+      }
+      if (req.method === 'POST') {
+        await handleViewerLoginSubmit(req, res, viewerLoginDeps, config.maxRequestBodyBytes);
+        return;
+      }
+      sendText(res, 405, 'method not allowed');
+      return;
+    }
+
     // owner 协议端点
     // 先确保 owner 记录存在（授权码和分享的外键目标），再交给端点处理
     const sessionUserId = currentOwnerId(req, loginDeps);
@@ -163,7 +191,97 @@ export function createRelay(config: RelayConfig): Relay {
       sessionUserId === undefined ? undefined : ensureOwnerRecord(sessionUserId, { ...loginDeps, owners: stores.owners });
     if (await routeOwnerEndpoint(req, res, url, ownerDeps, sessionOwnerId)) return;
 
+    // viewer 路由
+    if (await routeViewer(req, res, url)) return;
+
     sendText(res, 404, 'not found');
+  }
+
+  /**
+   * viewer 路由：页面、资源、RPC。
+   *
+   * 每个请求都重新检查 session 和 ACL，不缓存——owner 撤销访客后必须立即生效。
+   */
+  async function routeViewer(
+    req: import('node:http').IncomingMessage,
+    res: import('node:http').ServerResponse,
+    url: URL,
+  ): Promise<boolean> {
+    const path = url.pathname;
+
+    // 访客 RPC
+    if (path === '/__share/rpc') {
+      if (req.method !== 'POST') {
+        sendText(res, 405, 'method not allowed');
+        return true;
+      }
+      const shareId = url.searchParams.get('shareId') ?? '';
+      const actor = viewerActorOf(req);
+      if (actor === undefined) {
+        sendJson(res, 401, { error: 'sign-in-expired' });
+        return true;
+      }
+      const access = checkAccess(stores.shares.get(shareId), actor, now());
+      if (!access.ok) {
+        sendJson(res, statusForReason(access.reason), { error: access.reason });
+        return true;
+      }
+      await handleViewerRpc(req, res, shareId, actor, {
+        tunnel,
+        maxBodyBytes: config.maxRequestBodyBytes,
+      });
+      return true;
+    }
+
+    // 访客页面与资源
+    const shareId = url.searchParams.get('shareId') ?? '';
+    if (shareId === '') return false;
+
+    const actor = viewerActorOf(req);
+    if (actor === undefined) {
+      // 未登录：跳转到登录页
+      const returnTo = encodeURIComponent(`${path}?shareId=${encodeURIComponent(shareId)}`);
+      res.writeHead(302, { location: `/__liveshare/viewer-login?returnTo=${returnTo}`, 'cache-control': 'no-store' });
+      res.end();
+      return true;
+    }
+
+    const access = checkAccess(stores.shares.get(shareId), actor, now());
+    if (!access.ok) {
+      sendText(res, statusForReason(access.reason), access.reason);
+      return true;
+    }
+
+    const pageDeps = { tunnel, basePath: '', readTimeoutMs: 25_000 };
+
+    if (path === '/' || path === '/index.html') {
+      await handleViewerPage(req, res, shareId, actor, pageDeps);
+      return true;
+    }
+
+    // 资源路径：去掉前导斜杠
+    const assetPath = path.replace(/^\/+/, '');
+    if (assetPath !== '') {
+      await handleViewerAsset(req, res, shareId, assetPath, actor, pageDeps);
+      return true;
+    }
+
+    return false;
+  }
+
+  /**
+   * 从 viewer session 构造 actor。
+   *
+   * actor 由 relay 构造，绝不来自请求体——这是防身份冒用的关键。
+   */
+  function viewerActorOf(req: import('node:http').IncomingMessage): { providerId: string; tenantId: string; subjectId: string } | undefined {
+    const token = readCookie(req.headers.cookie, COOKIE_NAMES.viewer);
+    if (token === '') return undefined;
+    const record = sessions.verify(token, 'viewer', now());
+    if (record === undefined) return undefined;
+    const user = users.find(record.userId);
+    if (user === undefined) return undefined;
+    return { providerId: 'relay', tenantId: 'default', subjectId: user.subjectId };
   }
 
   return {

@@ -1,0 +1,125 @@
+/**
+ * viewer RPC：把访客请求转发给 owner。
+ *
+ * relay 只读 `op` 和 `id` 做路由，`body`/`payload` 原样转发不解析。
+ * 这是协议要求，也是安全边界——relay 不该理解业务内容。
+ */
+
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { readJson, sendJson, BodyTooLargeError } from '../http/index.js';
+import type { TunnelManager } from '../owner/tunnel.js';
+import type { ShareRpcActor } from '@deepseek-ai/dsh-experimental-liveshare-protocol';
+
+/** viewer RPC 的依赖。 */
+export interface ViewerRpcDeps {
+  readonly tunnel: TunnelManager;
+  readonly maxBodyBytes: number;
+}
+
+/** 支持的 op。 */
+const SUPPORTED_OPS = new Set(['call', 'stream-open', 'stream-next', 'stream-cancel']);
+
+/**
+ * 处理 `POST /__share/rpc`。
+ *
+ * 请求体形状（由 carrier 脚本生成）：
+ * - `{op: 'call', path, body}`
+ * - `{op: 'stream-open', id, endpoint, payload}`
+ * - `{op: 'stream-next', id}`
+ * - `{op: 'stream-cancel', id}`
+ * @param req - 请求。
+ * @param res - 响应。
+ * @param shareId - 分享 id。
+ * @param actor - 访客身份（由 relay 构造，不来自请求体）。
+ * @param deps - 依赖。
+ */
+export async function handleViewerRpc(
+  req: IncomingMessage,
+  res: ServerResponse,
+  shareId: string,
+  actor: ShareRpcActor,
+  deps: ViewerRpcDeps,
+): Promise<void> {
+  let body: unknown;
+  try {
+    body = await readJson(req, deps.maxBodyBytes);
+  } catch (error) {
+    if (error instanceof BodyTooLargeError) {
+      sendJson(res, 413, { error: 'request-too-large' });
+      return;
+    }
+    sendJson(res, 400, { error: 'invalid-request' });
+    return;
+  }
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+    sendJson(res, 400, { error: 'invalid-request' });
+    return;
+  }
+  const record = body as Record<string, unknown>;
+  const op = typeof record['op'] === 'string' ? record['op'] : '';
+  if (!SUPPORTED_OPS.has(op)) {
+    sendJson(res, 400, { error: 'invalid-request' });
+    return;
+  }
+
+  // 构造转发帧：只保留协议字段，丢弃任何夹带的身份字段
+  const forwarded = buildForwardedBody(op, record);
+
+  try {
+    const answer = await deps.tunnel.forward(shareId, forwarded, actor);
+    if (answer.body === undefined) {
+      res.writeHead(answer.status, { 'cache-control': 'no-store' });
+      res.end();
+      return;
+    }
+    sendJson(res, answer.status, answer.body);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message === 'owner-offline') {
+      sendJson(res, 503, { error: 'owner-offline' });
+      return;
+    }
+    if (message === 'request-timeout') {
+      sendJson(res, 504, { error: 'gateway-timeout' });
+      return;
+    }
+    if (message === 'cancelled') {
+      sendJson(res, 499, { error: 'gateway/cancelled' });
+      return;
+    }
+    sendJson(res, 502, { error: 'relay-unreachable' });
+  }
+}
+
+/**
+ * 构造转发给 owner 的请求体。
+ *
+ * **只保留协议定义的字段**，丢弃任何其他内容——特别是防止访客在请求体里
+ * 夹带 `actor`、`credential` 等身份字段试图冒充。
+ * @param op - 操作名。
+ * @param record - 原始请求体。
+ * @returns 转发体。
+ */
+function buildForwardedBody(op: string, record: Record<string, unknown>): unknown {
+  switch (op) {
+    case 'call':
+      return {
+        op: 'call',
+        path: typeof record['path'] === 'string' ? record['path'] : '',
+        body: record['body'],
+      };
+    case 'stream-open':
+      return {
+        op: 'stream-open',
+        id: typeof record['id'] === 'number' ? record['id'] : 0,
+        endpoint: typeof record['endpoint'] === 'string' ? record['endpoint'] : '',
+        payload: record['payload'],
+      };
+    case 'stream-next':
+      return { op: 'stream-next', id: typeof record['id'] === 'number' ? record['id'] : 0 };
+    case 'stream-cancel':
+      return { op: 'stream-cancel', id: typeof record['id'] === 'number' ? record['id'] : 0 };
+    default:
+      return { op };
+  }
+}
