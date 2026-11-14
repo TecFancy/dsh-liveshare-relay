@@ -1,0 +1,49 @@
+# Protocol gaps
+
+What this relay knows about the LiveShare wire, what it does not, and how each unknown is handled.
+
+Every entry states **how it was verified**. An entry marked "unverified" is a real risk: the relay
+must fail closed rather than guess.
+
+## Verified
+
+| Item | Contract | Evidence |
+|---|---|---|
+| Protocol version | `1` | `tunnel-protocol.ts:14` `LIVESHARE_PROTOCOL_VERSION = 1` |
+| Relay frame types | `share-rpc`, `share-rpc-cancel`, `share-access-state`, `share-rpc-res` | `tunnel-protocol.ts:249` + `parseGatewayFrame` |
+| Frame id | positive safe integer, else the frame is dropped | `tunnel-protocol.ts:frameEnvelope` |
+| Owner credential format | `<base64url(JSON)>.<signature>`, split on the **last** dot | `owner-credential-file.ts:74-107` |
+| Owner credential `expiresAt` | **number** (epoch ms), not a string | `owner-credential-file.ts:92` |
+| PKCE method | S256 only | `owner-authorization.ts:105` |
+| `POST /__liveshare/owner-credential` | `{code, code_verifier, instanceKey}` → `{credential}` or `{error}` | `owner-http-routes.ts:244-268` |
+| `code-replayed` | must be returned verbatim | `owner-http-routes.ts:262-268` |
+| `GET /__liveshare/owner-credential` | `{supported: true, ownerCredentialExpiresAt?}`; `supported` strictly boolean | `tunnel-supervision.ts:762-765` |
+| `POST /__liveshare/share/claim` | `{claimed: true, ownerCredentialExpiresAt?}`; `claimed` strictly boolean | `tunnel-supervision.ts:802-805` |
+| `GET /__liveshare/requests` | flat ACL object; owner merges `type: 'share-access-state'` | `relay-authority.ts:180-186` |
+| `DELETE /__liveshare/share` | 404 counts as success | `tunnel-supervision.ts:487-497` |
+| Stream idle TTL | `120_000` ms | `viewer-lifecycle.ts:32` |
+| `accessMode` runtime values | `open`, `selected` only; `approval` is retired and maps to `selected` | `owner-persistence.ts:254-255` |
+| Registration query params | `shareId`, `sessionId`, `protocolVersion`, `capabilities`, `allowedSubjectId` (repeatable), … | `registration-url.ts` |
+| Rejection timing | must be an HTTP status **before** the 101 | `tunnel-protocol.ts` comment |
+
+## Unverified
+
+These are not implemented yet. Each must be resolved before the phase that needs it.
+
+| Item | Why it matters | Needed by | How to verify |
+|---|---|---|---|
+| Repeated `claim` by the same owner | Response shape and whether it is idempotent | P2 | Read `tunnel-supervision.ts` claim loop; test against a real owner |
+| `audit` response schema | The owner parses it into a share audit view | P2 | `owner-share-operations.ts:791-805` + `readShareAudit` |
+| `ownerProviderId` / `ownerTenantId` → identity key | Wrong normalization silently admits or denies the wrong viewer | P2 | Read `relay-authority.ts` `accessSummaryForAcl`; test with a real owner |
+| Stream EOF semantics | A viewer page needs to know when a stream ended normally | P3 | `viewer-lifecycle.ts` stream release paths |
+| Viewer state → HTTP status mapping | Each refusal must carry its own status and code | P3 | `viewer-states.ts` `VIEWER_STATE_ANSWERS` |
+| `capabilities` response format | The owner compares declared capabilities | P2 | `tunnel-supervision.ts` probe paths |
+| Owner-authorize remaining form fields | The GET page must render what the owner's popup expects | P2 | `owner-authorization.ts` + a real owner login |
+
+## Deliberate non-goals
+
+- **`direct-connection` capability**: not implemented, not declared. A relay that declares it must
+  actually serve viewers without a relay hop.
+- **`actor-credential` capability**: not implemented, not declared. The relay asserts the actor
+  itself; it does not forward an owner-verifiable credential.
+- **`approval` access mode**: retired upstream. Mapped to `selected`, never surfaced as a third mode.
