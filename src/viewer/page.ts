@@ -54,6 +54,9 @@ export interface ViewerPageDeps {
   readonly basePath: string;
   /** 读超时，必须小于 owner 的 10 秒读预算。 */
   readonly readTimeoutMs: number;
+  /** asset 缓存，按字节数限制。 */
+  readonly cache: import('./cache.js').AssetCache;
+  readonly now: () => number;
 }
 
 /** 从 owner 取回一个资源的结果。 */
@@ -77,6 +80,11 @@ async function fetchAsset(
   actor: { providerId: string; tenantId: string; subjectId: string },
   deps: ViewerPageDeps,
 ): Promise<AssetResult | undefined> {
+  // 先查缓存
+  const cached = deps.cache.get(shareId, path, deps.now());
+  if (cached !== undefined) {
+    return { status: 200, contentType: cached.contentType, bytes: cached.bytes };
+  }
   try {
     const answer = await deps.tunnel.forward(shareId, { op: 'asset', path }, actor);
     if (answer.status !== 200) return undefined;
@@ -84,11 +92,12 @@ async function fetchAsset(
     if (typeof body !== 'object' || body === null) return undefined;
     const record = body as Record<string, unknown>;
     if (typeof record['base64'] !== 'string') return undefined;
-    return {
-      status: 200,
-      contentType: typeof record['contentType'] === 'string' ? record['contentType'] : 'application/octet-stream',
-      bytes: Buffer.from(record['base64'], 'base64'),
-    };
+    const bytes = Buffer.from(record['base64'], 'base64');
+    const contentType =
+      typeof record['contentType'] === 'string' ? record['contentType'] : 'application/octet-stream';
+    // 写入缓存（超过上限的会被自动丢弃）
+    deps.cache.set(shareId, path, bytes, contentType, deps.now());
+    return { status: 200, contentType, bytes };
   } catch {
     return undefined;
   }

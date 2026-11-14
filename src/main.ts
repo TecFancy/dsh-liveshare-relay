@@ -17,6 +17,8 @@ import { routeOwnerEndpoint, type OwnerEndpointDeps } from './owner/endpoints.js
 import { currentOwnerId, ensureOwnerRecord, handleLoginPage, handleLoginSubmit, handleLogout, type LoginDeps } from './owner/login.js';
 import { handleViewerPage, handleViewerAsset } from './viewer/page.js';
 import { handleViewerRpc } from './viewer/rpc.js';
+import { StreamTracker } from './viewer/streams.js';
+import { AssetCache } from './viewer/cache.js';
 import { checkAccess, statusForReason } from './viewer/access.js';
 import { handleViewerLoginPage, handleViewerLoginSubmit, type ViewerLoginDeps } from './viewer/login.js';
 import { COOKIE_NAMES, readCookie } from './auth/session.js';
@@ -28,6 +30,7 @@ export interface Relay {
   readonly users: UserDirectory;
   readonly sessions: SessionService;
   readonly tunnel: TunnelManager;
+  readonly streams: StreamTracker;
   readonly server: Server;
   listen(): Promise<{ host: string; port: number }>;
   close(): Promise<void>;
@@ -44,6 +47,8 @@ export function createRelay(config: RelayConfig): Relay {
   const sessions = new SessionService(stores.sessions, config.sessionTtlMs);
   const loginLimiter = new RateLimiter(config.loginMaxAttempts, config.loginWindowMs);
   const tunnel = new TunnelManager();
+  const streams = new StreamTracker(config.streamIdleTtlMs, config.maxStreamsPerViewer, config.maxStreamsPerShare);
+  const assetCache = new AssetCache(config.assetCacheMaxBytes, config.assetCacheEntryMaxBytes);
   const authService = new OwnerAuthService(
     stores.authCodes,
     stores.owners,
@@ -229,6 +234,8 @@ export function createRelay(config: RelayConfig): Relay {
       await handleViewerRpc(req, res, shareId, actor, {
         tunnel,
         maxBodyBytes: config.maxRequestBodyBytes,
+        streams,
+        now,
       });
       return true;
     }
@@ -252,7 +259,7 @@ export function createRelay(config: RelayConfig): Relay {
       return true;
     }
 
-    const pageDeps = { tunnel, basePath: '', readTimeoutMs: 25_000 };
+    const pageDeps = { tunnel, basePath: '', readTimeoutMs: 25_000, cache: assetCache, now };
 
     if (path === '/' || path === '/index.html') {
       // sessionId 从 owner 的注册信息取，页面用它打开正确的会话
@@ -292,6 +299,7 @@ export function createRelay(config: RelayConfig): Relay {
     users,
     sessions,
     tunnel,
+    streams,
     server,
     listen() {
       return new Promise((resolve, reject) => {
@@ -368,6 +376,10 @@ async function main(): Promise<void> {
     relay.stores.authCodes.prune(now);
     relay.stores.sessions.prune(now);
     relay.stores.audit.prune(now - 90 * 24 * 3600_000);
+    // 空闲超时的流：通知 owner 取消，释放资源
+    for (const expired of relay.streams.prune(now)) {
+      relay.tunnel.cancel(expired.shareId, expired.id);
+    }
   }, 60_000);
   pruneTimer.unref();
 

@@ -14,6 +14,8 @@ import type { ShareRpcActor } from '@deepseek-ai/dsh-experimental-liveshare-prot
 export interface ViewerRpcDeps {
   readonly tunnel: TunnelManager;
   readonly maxBodyBytes: number;
+  readonly streams: import('./streams.js').StreamTracker;
+  readonly now: () => number;
 }
 
 /** 支持的 op。 */
@@ -64,6 +66,23 @@ export async function handleViewerRpc(
 
   // 构造转发帧：只保留协议字段，丢弃任何夹带的身份字段
   const forwarded = buildForwardedBody(op, record);
+
+  // 流跟踪：强制空闲 TTL 和并发上限
+  const viewerKey = `${actor.providerId}:${actor.tenantId}:${actor.subjectId}`;
+  const streamId = typeof record['id'] === 'number' ? record['id'] : 0;
+  if (op === 'stream-open') {
+    if (!deps.streams.open(shareId, viewerKey, streamId, deps.now())) {
+      sendJson(res, 429, { error: 'too-many-streams' });
+      return;
+    }
+  } else if (op === 'stream-next') {
+    if (!deps.streams.touch(shareId, streamId, deps.now())) {
+      sendJson(res, 404, { error: 'stream-not-found' });
+      return;
+    }
+  } else if (op === 'stream-cancel') {
+    deps.streams.close(shareId, streamId);
+  }
 
   try {
     const answer = await deps.tunnel.forward(shareId, forwarded, actor);
