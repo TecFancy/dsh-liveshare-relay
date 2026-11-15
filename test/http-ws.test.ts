@@ -430,13 +430,10 @@ describe('授权完成页的 postMessage 目标（修复 DSH 收不到码）', (
     });
     const html = await authRes.text();
 
-    // 完成页里 `var target = "..."` 应该是 relay 的 origin
+    // 完成页里 `var target = "..."` 必须是 DSH opener 的 origin（3080 端口）
     const targetMatch = /var target = "([^"]*)"/u.exec(html);
     const target = targetMatch?.[1] ?? '';
-    // 测试配置里 publicUrl 为空，所以回退到请求头推导的 origin
-    expect(target).toContain('127.0.0.1');
-    // 关键：不能是 DSH 的 origin（3080 端口）
-    expect(target).not.toContain(':3080');
+    expect(target).toBe('http://127.0.0.1:3080');
   });
 });
 
@@ -465,16 +462,13 @@ describe('授权完成页的 ACK 监听（修复窗口不关闭）', () => {
     });
     const html = await authRes.text();
 
-    // postMessage 的 target 是 relay 的 origin
+    // postMessage 的 target 必须是 **DSH opener 的 origin**（浏览器投递规则）
     const targetMatch = /var target = "([^"]*)"/u.exec(html);
-    expect(targetMatch?.[1]).toBeTruthy();
-    // ACK 监听的 openerOrigin 是 DSH 的 origin
+    expect(targetMatch?.[1]).toBe('http://127.0.0.1:3080');
+    // ACK 的 event.origin 也是 DSH 的 origin
     const openerMatch = /var openerOrigin = "([^"]*)"/u.exec(html);
     expect(openerMatch?.[1]).toBe('http://127.0.0.1:3080');
-    // 两者必须不同，否则 ACK 永远收不到
-    expect(targetMatch?.[1]).not.toBe(openerMatch?.[1]);
-    // 监听器必须用 openerOrigin 校验，不是 target
+    // 监听器必须用 openerOrigin 校验
     expect(html).toContain('event.origin !== openerOrigin');
-    expect(html).not.toContain('event.origin !== target');
   });
 });

@@ -85,7 +85,6 @@ export function createRelay(config: RelayConfig): Relay {
     signingSecret: config.signingSecret,
     maxBodyBytes: config.maxRequestBodyBytes,
     now,
-    publicUrl: config.publicUrl,
   };
 
   const server = createServer((req, res) => {

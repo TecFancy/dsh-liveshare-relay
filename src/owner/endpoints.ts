@@ -21,8 +21,6 @@ export interface OwnerEndpointDeps {
   readonly signingSecret: Buffer;
   readonly maxBodyBytes: number;
   readonly now: () => number;
-  /** 配置的公开地址，用于推导 relay 自己的 origin。 */
-  readonly publicUrl: string;
 }
 
 /** 端点处理结果：是否已处理。 */
@@ -324,10 +322,7 @@ async function handleAuthorizeSubmit(
   }
 
   const issued = deps.authService.issueCode(sessionOwnerId, challenge, instance, deps.now());
-  // relay 自己的 origin：优先用配置的 publicUrl，回退到请求头。
-  // 这是 postMessage 的 targetOrigin，必须与 DSH 侧 `messageOrigin: new URL(relay).origin` 一致。
-  const relayOrigin = deps.publicUrl !== '' ? new URL(deps.publicUrl).origin : `${req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http'}://${req.headers['host'] ?? 'localhost'}`;
-  sendHtml(res, 200, renderAuthorizeComplete({ state, code: issued.code, origin, relayOrigin }));
+  sendHtml(res, 200, renderAuthorizeComplete({ state, code: issued.code, origin }));
 }
 
 /** 渲染错误页。 */
@@ -370,16 +365,17 @@ button{margin-top:1.5rem;padding:.6rem 1.4rem;font-size:1rem;cursor:pointer}</st
 }
 
 /** 渲染授权完成页：把码交回 opener。 */
-function renderAuthorizeComplete(input: { state: string; code: string; origin: string; relayOrigin: string }): string {
+function renderAuthorizeComplete(input: { state: string; code: string; origin: string }): string {
   const payload = JSON.stringify({ type: 'liveshare-auth-code', state: input.state, code: input.code }).replace(
     /</gu,
     '\\u003c',
   );
-  // postMessage 的 targetOrigin 必须是 **relay 自己的 origin**，不是 DSH 的 origin。
-  // DSH 侧用 `messageOrigin: new URL(relay).origin` 校验 event.origin，
-  // 如果这里发到 DSH 的 origin，浏览器会拒绝投递，DSH 永远收不到码。
-  const expectedOrigin = JSON.stringify(input.relayOrigin).replace(/</gu, '\\u003c');
-  // DSH 页面的 origin：ACK 从这个 origin 发来
+  // postMessage 的 targetOrigin 必须是 **接收者（DSH opener）的 origin**。
+  // 这是浏览器投递规则：消息只能投给 targetOrigin 指定的源。
+  // 注意与 DSH 侧的 `messageOrigin` 区分——那个是 DSH 校验「发送者」用的，
+  // 值是 relay 的 origin；这里是 relay 指定「接收者」，值是 DSH 的 origin。
+  const expectedOrigin = JSON.stringify(input.origin).replace(/</gu, '\\u003c');
+  // ACK 从 DSH 页面发来，event.origin 也是 DSH 的 origin
   const openerOrigin = JSON.stringify(input.origin).replace(/</gu, '\\u003c');
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Authorized</title>
 <style>body{font-family:system-ui,sans-serif;max-width:32rem;margin:8vh auto;padding:0 1.25rem;color:#222}</style></head>
