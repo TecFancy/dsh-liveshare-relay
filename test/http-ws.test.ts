@@ -403,3 +403,39 @@ describe('授权页未登录时跳转（修复 Sign in required）', () => {
     expect(returnTo).toContain('state=s');
   });
 });
+
+describe('授权完成页的 postMessage 目标（修复 DSH 收不到码）', () => {
+  it('postMessage 的 targetOrigin 是 relay 自己的 origin，不是 DSH 的 origin', async () => {
+    // 走完整授权，拿到完成页 HTML
+    const verifier = randomBytes(32).toString('base64url');
+    const challenge = (await import('node:crypto')).createHash('sha256').update(verifier).digest('base64url');
+    const pageRes = await fetch(
+      `${baseUrl}/__liveshare/owner-authorize?state=s1&code_challenge=${challenge}&instance=inst1&origin=${encodeURIComponent('http://127.0.0.1:3080')}`,
+      { headers: { cookie: `relay_owner_session=${ownerCookie}` } },
+    );
+    const pageHtml = await pageRes.text();
+    const csrfMatch = /name="csrf" value="([^"]*)"/u.exec(pageHtml);
+    const csrf = csrfMatch?.[1] ?? '';
+
+    const authRes = await fetch(`${baseUrl}/__liveshare/owner-authorize`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: `relay_owner_session=${ownerCookie}` },
+      body: new URLSearchParams({
+        state: 's1',
+        code_challenge: challenge,
+        instance: 'inst1',
+        origin: 'http://127.0.0.1:3080',
+        csrf,
+      }),
+    });
+    const html = await authRes.text();
+
+    // 完成页里 `var target = "..."` 应该是 relay 的 origin
+    const targetMatch = /var target = "([^"]*)"/u.exec(html);
+    const target = targetMatch?.[1] ?? '';
+    // 测试配置里 publicUrl 为空，所以回退到请求头推导的 origin
+    expect(target).toContain('127.0.0.1');
+    // 关键：不能是 DSH 的 origin（3080 端口）
+    expect(target).not.toContain(':3080');
+  });
+});
