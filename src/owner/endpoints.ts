@@ -379,6 +379,8 @@ function renderAuthorizeComplete(input: { state: string; code: string; origin: s
   // DSH 侧用 `messageOrigin: new URL(relay).origin` 校验 event.origin，
   // 如果这里发到 DSH 的 origin，浏览器会拒绝投递，DSH 永远收不到码。
   const expectedOrigin = JSON.stringify(input.relayOrigin).replace(/</gu, '\\u003c');
+  // DSH 页面的 origin：ACK 从这个 origin 发来
+  const openerOrigin = JSON.stringify(input.origin).replace(/</gu, '\\u003c');
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Authorized</title>
 <style>body{font-family:system-ui,sans-serif;max-width:32rem;margin:8vh auto;padding:0 1.25rem;color:#222}</style></head>
 <body>
@@ -388,9 +390,13 @@ function renderAuthorizeComplete(input: { state: string; code: string; origin: s
 (function () {
   var payload = ${payload};
   var target = ${expectedOrigin};
+  var openerOrigin = ${openerOrigin};
   try { if (window.opener) window.opener.postMessage(payload, target); } catch (error) {}
+  // ACK 来自 DSH 页面，所以 event.origin 是 **DSH 的 origin**（openerOrigin），
+  // 不是 relay 自己的 origin（target）。这里必须用 openerOrigin 校验。
   window.addEventListener('message', function (event) {
-    if (event.origin !== target) return;
+    if (event.origin !== openerOrigin) return;
+    if (event.source !== window.opener) return;
     var data = event.data;
     if (!data || data.type !== 'liveshare-auth-ack' || data.state !== payload.state) return;
     setTimeout(function () { window.close(); }, 150);

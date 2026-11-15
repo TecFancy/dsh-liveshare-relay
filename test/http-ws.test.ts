@@ -439,3 +439,42 @@ describe('授权完成页的 postMessage 目标（修复 DSH 收不到码）', (
     expect(target).not.toContain(':3080');
   });
 });
+
+describe('授权完成页的 ACK 监听（修复窗口不关闭）', () => {
+  it('完成页同时包含 relay origin 和 opener origin', async () => {
+    const verifier = randomBytes(32).toString('base64url');
+    const challenge = (await import('node:crypto')).createHash('sha256').update(verifier).digest('base64url');
+    const pageRes = await fetch(
+      `${baseUrl}/__liveshare/owner-authorize?state=s1&code_challenge=${challenge}&instance=inst1&origin=${encodeURIComponent('http://127.0.0.1:3080')}`,
+      { headers: { cookie: `relay_owner_session=${ownerCookie}` } },
+    );
+    const pageHtml = await pageRes.text();
+    const csrfMatch = /name="csrf" value="([^"]*)"/u.exec(pageHtml);
+    const csrf = csrfMatch?.[1] ?? '';
+
+    const authRes = await fetch(`${baseUrl}/__liveshare/owner-authorize`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: `relay_owner_session=${ownerCookie}` },
+      body: new URLSearchParams({
+        state: 's1',
+        code_challenge: challenge,
+        instance: 'inst1',
+        origin: 'http://127.0.0.1:3080',
+        csrf,
+      }),
+    });
+    const html = await authRes.text();
+
+    // postMessage 的 target 是 relay 的 origin
+    const targetMatch = /var target = "([^"]*)"/u.exec(html);
+    expect(targetMatch?.[1]).toBeTruthy();
+    // ACK 监听的 openerOrigin 是 DSH 的 origin
+    const openerMatch = /var openerOrigin = "([^"]*)"/u.exec(html);
+    expect(openerMatch?.[1]).toBe('http://127.0.0.1:3080');
+    // 两者必须不同，否则 ACK 永远收不到
+    expect(targetMatch?.[1]).not.toBe(openerMatch?.[1]);
+    // 监听器必须用 openerOrigin 校验，不是 target
+    expect(html).toContain('event.origin !== openerOrigin');
+    expect(html).not.toContain('event.origin !== target');
+  });
+});
