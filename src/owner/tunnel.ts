@@ -17,6 +17,7 @@ import {
   type ShareRpcActor,
 } from '@deepseek-ai/dsh-experimental-liveshare-protocol';
 import type { RegistrationRequest } from './registration.js';
+import { safeEqual } from '../shared/crypto.js';
 
 /** 一个在途请求。 */
 interface PendingRequest {
@@ -113,6 +114,23 @@ export class TunnelManager {
    */
   registrationOf(shareId: string): RegistrationRequest | undefined {
     return this.connections.get(shareId)?.registration;
+  }
+
+  /**
+   * 校验一个 gateway token 是否属于某个分享的当前连接。
+   *
+   * owner 的 `GET /__liveshare/requests` 只带 `Authorization: Bearer <gatewayToken>`，
+   * 不带 owner credential。所以 relay 必须用这个 token 本身做认证：
+   * 它必须等于该 share 当前连接的 token，否则就是伪造或过期。
+   * @param shareId - 分享 id。
+   * @param token - 请求带来的 Bearer token。
+   * @returns 是否匹配当前连接。
+   */
+  verifyGatewayToken(shareId: string, token: string): boolean {
+    if (token === '') return false;
+    const connection = this.connections.get(shareId);
+    if (connection === undefined) return false;
+    return safeEqual(connection.gatewayToken, token);
   }
 
   /**

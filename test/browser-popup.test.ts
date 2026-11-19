@@ -81,10 +81,9 @@ document.getElementById('open').onclick = () => {
         }
       }
 
-      const messages = (await page.evaluate(() => (window as unknown as { __messages: unknown[] }).__messages)) as {
-        origin: string;
-        type: string;
-      }[];
+      const messages = (await page.evaluate(
+        () => (globalThis as unknown as { __messages: unknown[] }).__messages,
+      )) as { origin: string; type: string }[];
       expect(messages).toHaveLength(1);
       expect(messages[0]?.type).toBe('liveshare-auth-code');
       expect(messages[0]?.origin).toBe(OPENER_ORIGIN);

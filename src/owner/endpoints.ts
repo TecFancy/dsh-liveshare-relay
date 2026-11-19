@@ -136,19 +136,16 @@ function handleRequests(req: IncomingMessage, res: ServerResponse, url: URL, dep
     sendJson(res, 404, { error: 'share-not-found' });
     return;
   }
-  // owner credential 必须有效，且分享必须属于该 owner
-  const ownerId = authenticateOwner(ownerCredentialOf(req), deps);
-  if (ownerId === undefined) {
-    sendJson(res, 401, { error: 'owner-credential-required' });
+  // owner 的 requests 请求只带 `Authorization: Bearer <gatewayToken>`，不带 owner credential。
+  // 认证靠 token 本身：它必须等于该 share 当前连接的 gateway token。
+  // 这样既堵住「任意 Bearer 读 ACL」，又不要求 owner 发它不会发的头。
+  if (!deps.tunnel.verifyGatewayToken(shareId, token)) {
+    sendJson(res, 401, { error: 'bad-gateway-token' });
     return;
   }
   const share = deps.stores.shares.get(shareId);
   if (share === undefined) {
     sendJson(res, 404, { error: 'share-not-found' });
-    return;
-  }
-  if (share.ownerId !== ownerId) {
-    sendJson(res, 403, { error: 'not-share-owner' });
     return;
   }
   if (share.stopped) {
@@ -221,13 +218,13 @@ function handleStopShare(req: IncomingMessage, res: ServerResponse, url: URL, de
     sendJson(res, 404, { error: 'share-not-found' });
     return;
   }
-  // 归属校验：只有 owner 能停自己的分享
-  const ownerId = authenticateOwner(ownerCredentialOf(req), deps);
-  if (ownerId === undefined || share.ownerId !== ownerId) {
+  // owner 的 DELETE 也只带 Bearer gateway token，不带 owner credential。
+  // 认证靠 token 属于该 share 的当前连接；归属由 share.ownerId 保证。
+  if (!deps.tunnel.verifyGatewayToken(shareId, token)) {
     sendJson(res, 403, { error: 'not-share-owner' });
     return;
   }
-  deps.stores.shares.stop(shareId, ownerId);
+  deps.stores.shares.stop(shareId, share.ownerId);
   deps.tunnel.disconnect(shareId);
   sendJson(res, 200, { stopped: true });
 }

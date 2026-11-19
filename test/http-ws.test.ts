@@ -123,6 +123,40 @@ afterAll(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+/**
+ * 通过真实 WebSocket 注册一个隧道，让 relay 记住 gateway token。
+ * 这是 owner 的真实行为：先注册，再读 ACL。
+ */
+async function registerTunnel(shareId: string, gatewayToken: string): Promise<void> {
+  const url = new URL(`${baseUrl.replace('http', 'ws')}/__tunnel_gateway__`);
+  url.searchParams.set('shareId', shareId);
+  url.searchParams.set('sessionId', `sess-${shareId}`);
+  url.searchParams.set('protocolVersion', '1');
+  url.searchParams.set('accessMode', 'open');
+  await new Promise<void>((resolve, reject) => {
+    const ws = new WebSocket(url.href, {
+      headers: { authorization: `Bearer ${gatewayToken}`, 'x-liveshare-owner-credential': credential },
+    });
+    const timer = setTimeout(() => {
+      ws.terminate();
+      reject(new Error('tunnel registration timed out'));
+    }, 5_000);
+    ws.on('open', () => {
+      clearTimeout(timer);
+      // 保持连接打开，不关闭——requests 需要连接在线
+      resolve();
+    });
+    ws.on('unexpected-response', (_req, res) => {
+      clearTimeout(timer);
+      reject(new Error(`tunnel registration refused: ${String(res.statusCode)}`));
+    });
+    ws.on('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+  });
+}
+
 function extractCookie(res: Response, name: string): string {
   const raw = res.headers.get('set-cookie') ?? '';
   const match = new RegExp(`${name}=([^;]+)`, 'u').exec(raw);
@@ -202,19 +236,30 @@ describe('授权链路', () => {
     expect(typeof payload.expiresAt).toBe('number');
   });
 
-  it('带 credential 的 GET requests 成功', async () => {
-    // 先 claim 一个分享
-    await fetch(`${baseUrl}/__liveshare/share/claim?shareId=share-a`, {
-      method: 'POST',
-      headers: { authorization: 'Bearer token-a', 'x-liveshare-owner-credential': credential },
-    });
-    const res = await fetch(`${baseUrl}/__liveshare/requests?shareId=share-a`, {
-      headers: { authorization: 'Bearer token-a', 'x-liveshare-owner-credential': credential },
+  it('owner 真实形状的 GET requests 成功（只带 Bearer，不带 owner credential）', async () => {
+    // 关键：owner 的 relay-authority.ts:158 只发 `Authorization: Bearer <gatewayToken>`。
+    // 测试必须模拟这个真实形状，否则会掩盖契约不匹配。
+    const shareId = 'share-real-shape';
+    const gatewayToken = 'gateway-token-real-shape';
+    // 先通过 WebSocket 注册，让 relay 记住这个 gateway token
+    await registerTunnel(shareId, gatewayToken);
+    // 然后按 owner 的真实形状请求
+    const res = await fetch(`${baseUrl}/__liveshare/requests?shareId=${shareId}`, {
+      headers: { authorization: `Bearer ${gatewayToken}` },
     });
     expect(res.status).toBe(200);
     const body = (await res.json()) as { accessMode?: string; version?: number };
     expect(body.accessMode).toBe('open');
     expect(typeof body.version).toBe('number');
+  });
+
+  it('错误的 gateway token 读 requests 返回 401', async () => {
+    const shareId = 'share-wrong-token';
+    await registerTunnel(shareId, 'correct-token');
+    const res = await fetch(`${baseUrl}/__liveshare/requests?shareId=${shareId}`, {
+      headers: { authorization: 'Bearer wrong-token' },
+    });
+    expect(res.status).toBe(401);
   });
 
   it('claim 返回 claimed: true', async () => {
@@ -230,9 +275,22 @@ describe('授权链路', () => {
   it('DELETE 不存在的分享返回 404（幂等成功）', async () => {
     const res = await fetch(`${baseUrl}/__liveshare/share?shareId=never-existed`, {
       method: 'DELETE',
-      headers: { authorization: 'Bearer token-c', 'x-liveshare-owner-credential': credential },
+      headers: { authorization: 'Bearer token-c' },
     });
     expect(res.status).toBe(404);
+  });
+
+  it('owner 真实形状的 DELETE 成功（只带 Bearer）', async () => {
+    const shareId = 'share-delete-real';
+    const gatewayToken = 'gateway-delete-real';
+    await registerTunnel(shareId, gatewayToken);
+    const res = await fetch(`${baseUrl}/__liveshare/share?shareId=${shareId}`, {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${gatewayToken}` },
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { stopped?: unknown };
+    expect(body.stopped).toBe(true);
   });
 });
 

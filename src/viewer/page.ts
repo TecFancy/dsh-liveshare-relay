@@ -87,18 +87,35 @@ async function fetchAsset(
   }
   try {
     const answer = await deps.tunnel.forward(shareId, { op: 'asset', path }, actor);
-    if (answer.status !== 200) return undefined;
+    if (answer.status !== 200) {
+      // 记录 owner 的拒绝原因，否则页面只显示「host is offline」，无法定位
+      process.stderr.write(
+        `relay: asset refused share=${shareId} path=${JSON.stringify(path)} status=${String(answer.status)} body=${JSON.stringify(answer.body)?.slice(0, 300)}\n`,
+      );
+      return undefined;
+    }
     const body = answer.body;
-    if (typeof body !== 'object' || body === null) return undefined;
+    if (typeof body !== 'object' || body === null) {
+      process.stderr.write(`relay: asset body not an object share=${shareId} path=${JSON.stringify(path)}\n`);
+      return undefined;
+    }
     const record = body as Record<string, unknown>;
-    if (typeof record['base64'] !== 'string') return undefined;
+    if (typeof record['base64'] !== 'string') {
+      process.stderr.write(
+        `relay: asset body has no base64 share=${shareId} path=${JSON.stringify(path)} keys=${Object.keys(record).join(',')}\n`,
+      );
+      return undefined;
+    }
     const bytes = Buffer.from(record['base64'], 'base64');
     const contentType =
       typeof record['contentType'] === 'string' ? record['contentType'] : 'application/octet-stream';
     // 写入缓存（超过上限的会被自动丢弃）
     deps.cache.set(shareId, path, bytes, contentType, deps.now());
     return { status: 200, contentType, bytes };
-  } catch {
+  } catch (error) {
+    process.stderr.write(
+      `relay: asset forward failed share=${shareId} path=${JSON.stringify(path)} error=${error instanceof Error ? error.message : String(error)}\n`,
+    );
     return undefined;
   }
 }
