@@ -126,8 +126,15 @@ afterAll(async () => {
 /**
  * 通过真实 WebSocket 注册一个隧道，让 relay 记住 gateway token。
  * 这是 owner 的真实行为：先注册，再读 ACL。
+ * @param shareId - 分享 id。
+ * @param gatewayToken - 注册携带的 gateway token。
+ * @param answerAsset - 可选：收到 `asset` 请求时替身 owner 给出的应答（用于页面/资源测试）。
  */
-async function registerTunnel(shareId: string, gatewayToken: string): Promise<void> {
+async function registerTunnel(
+  shareId: string,
+  gatewayToken: string,
+  answerAsset?: (path: string) => { status: number; body: unknown },
+): Promise<void> {
   const url = new URL(`${baseUrl.replace('http', 'ws')}/__tunnel_gateway__`);
   url.searchParams.set('shareId', shareId);
   url.searchParams.set('sessionId', `sess-${shareId}`);
@@ -146,6 +153,21 @@ async function registerTunnel(shareId: string, gatewayToken: string): Promise<vo
       // 保持连接打开，不关闭——requests 需要连接在线
       resolve();
     });
+    if (answerAsset !== undefined) {
+      ws.on('message', (data: unknown) => {
+        const frame = JSON.parse(String(data)) as {
+          type?: string;
+          id?: number;
+          body?: { op?: string; path?: string };
+        };
+        if (frame.type !== 'share-rpc' || frame.id === undefined) return;
+        const path = frame.body?.op === 'asset' ? (frame.body.path ?? '') : '';
+        const answer = answerAsset(path);
+        ws.send(
+          JSON.stringify({ type: 'share-rpc-res', id: frame.id, status: answer.status, body: answer.body }),
+        );
+      });
+    }
     ws.on('unexpected-response', (_req, res) => {
       clearTimeout(timer);
       reject(new Error(`tunnel registration refused: ${String(res.statusCode)}`));
@@ -528,5 +550,75 @@ describe('授权完成页的 ACK 监听（修复窗口不关闭）', () => {
     expect(openerMatch?.[1]).toBe('http://127.0.0.1:3080');
     // 监听器必须用 openerOrigin 校验
     expect(html).toContain('event.origin !== openerOrigin');
+  });
+});
+
+describe('viewer 页面资源（浏览器真实形状）', () => {
+  it('页面把分享绑到 cookie，子资源不带 shareId 也能取回，插件查询串原样转发', async () => {
+    const shareId = 'share-viewer-page';
+    const gatewayToken = 'gateway-viewer-page';
+    const paths: string[] = [];
+    await registerTunnel(shareId, gatewayToken, (path) => {
+      paths.push(path);
+      if (path === '') {
+        return {
+          status: 200,
+          body: {
+            contentType: 'text/html; charset=utf-8',
+            base64: Buffer.from('<html><head></head><body>viewer</body></html>').toString('base64'),
+          },
+        };
+      }
+      return {
+        status: 200,
+        body: {
+          contentType: 'text/javascript; charset=utf-8',
+          base64: Buffer.from('console.log(1)').toString('base64'),
+        },
+      };
+    });
+
+    // 1) 页面：带 shareId，响应把分享绑到 cookie 上
+    const page = await fetch(`${baseUrl}/?shareId=${shareId}`, {
+      headers: { cookie: `relay_viewer_session=${viewerCookie}` },
+      redirect: 'manual',
+    });
+    expect(page.status).toBe(200);
+    expect(await page.text()).toContain('viewer');
+    const shareCookie =
+      page.headers
+        .getSetCookie()
+        .map((line) => /^relay_viewer_share=([^;]+)/u.exec(line)?.[1])
+        .find((value) => value !== undefined) ?? '';
+    expect(shareCookie).toBe(shareId);
+    const setCookieLine = page.headers.getSetCookie().find((line) => line.startsWith('relay_viewer_share=')) ?? '';
+    expect(setCookieLine).toContain('HttpOnly');
+    expect(setCookieLine).toContain('SameSite=Lax');
+
+    const cookie = `relay_viewer_session=${viewerCookie}; relay_viewer_share=${shareCookie}`;
+
+    // 2) 静态资源：浏览器请求 /assets/… 时不带 shareId，靠 cookie 解析
+    const asset = await fetch(`${baseUrl}/assets/index-abc.js`, { headers: { cookie } });
+    expect(asset.status).toBe(200);
+    expect(await asset.text()).toBe('console.log(1)');
+    expect(paths).toContain('assets/index-abc.js');
+
+    // 3) 插件 bundle：模块列表与 rev 在查询串里，必须原样转发
+    const pluginQuery = '??@deepseek-ai/dsh-client-modules/client.js&rev=320cb1b632a3';
+    const plugin = await fetch(`${baseUrl}/plugins/${pluginQuery}`, { headers: { cookie } });
+    expect(plugin.status).toBe(200);
+    expect(paths).toContain(`plugins/${pluginQuery}`);
+
+    // 4) 显式带 shareId 的资源请求：转发给 owner 前必须摘掉它
+    const explicit = await fetch(`${baseUrl}/assets/index-abc.js?shareId=${shareId}`, { headers: { cookie } });
+    expect(explicit.status).toBe(200);
+    expect(paths.every((path) => !path.includes('shareId'))).toBe(true);
+  });
+
+  it('没有 shareId 也没有绑定 cookie 的资源请求仍然 404', async () => {
+    const res = await fetch(`${baseUrl}/assets/index-abc.js`, {
+      headers: { cookie: `relay_viewer_session=${viewerCookie}` },
+    });
+    expect(res.status).toBe(404);
   });
 });

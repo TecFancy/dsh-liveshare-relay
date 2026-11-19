@@ -9,7 +9,7 @@ import { openStores, hashToken, type Stores } from './store/index.js';
 import { loadUsers, UserDirectory, UsersFileError } from './auth/users.js';
 import { SessionService } from './auth/session.js';
 import { RateLimiter } from './auth/rate-limit.js';
-import { sendJson, sendText, requestUrl } from './http/index.js';
+import { sendJson, sendText, requestUrl, isSecureRequest } from './http/index.js';
 import { OwnerAuthService } from './owner/auth-code.js';
 import { authenticateCredential } from './auth/credential.js';
 import { TunnelManager } from './owner/tunnel.js';
@@ -22,7 +22,7 @@ import { StreamTracker } from './viewer/streams.js';
 import { AssetCache } from './viewer/cache.js';
 import { checkAccess, statusForReason } from './viewer/access.js';
 import { handleViewerLoginPage, handleViewerLoginSubmit, type ViewerLoginDeps } from './viewer/login.js';
-import { COOKIE_NAMES, readCookie } from './auth/session.js';
+import { COOKIE_NAMES, buildSetCookie, readCookie } from './auth/session.js';
 
 /** 运行中的 Relay 实例。 */
 export interface Relay {
@@ -35,6 +35,43 @@ export interface Relay {
   readonly server: Server;
   listen(): Promise<{ host: string; port: number }>;
   close(): Promise<void>;
+}
+
+/**
+ * 当前页面绑定的分享 id。
+ *
+ * HTML 里的资源地址是相对路径（`./assets/…`、`plugins/??…`），浏览器请求子资源时不会
+ * 带 `?shareId=`。页面响应把这枚 cookie 绑到当前分享上，子资源请求靠它解析 shareId。
+ * 它只是「这一页是哪个分享」的提示：ACL 仍按 viewer session 逐请求校验，伪造它只能读到
+ * 本来就有权访问的分享。
+ */
+const VIEWER_SHARE_COOKIE = 'relay_viewer_share';
+
+/**
+ * 从查询串里摘掉 relay 自己的 `shareId` 参数，其余字节原样保留。
+ *
+ * 插件 bundle 的模块列表就在查询串里（`??pkg/client.js&rev=…`），不能经
+ * `URLSearchParams` 重新编码，否则 owner 侧按 `pathname + search` 查 bundle 会查不到。
+ * @param search - 原始查询串（含前导 `?`，可为空）。
+ * @returns 去掉 `shareId` 后的查询串，没有剩余参数时为空串。
+ */
+function stripShareParam(search: string): string {
+  if (search === '') return '';
+  const body = search.startsWith('?') ? search.slice(1) : search;
+  const kept = body.split('&').filter((pair) => !pair.startsWith('shareId='));
+  return kept.length === 0 ? '' : `?${kept.join('&')}`;
+}
+
+/**
+ * owner 侧要的页面相对资源路径：pathname 去掉前导斜杠，拼上原查询串（去掉 shareId）。
+ *
+ * owner 的 `readViewerAsset` 明确接收「包含 query 的页面相对路径」：插件 bundle 的
+ * 模块列表与 `rev` 都在 query 里，丢了它只能拿到 404。
+ * @param url - 访客请求的 URL。
+ * @returns 转发给 owner 的路径。
+ */
+function viewerAssetPath(url: URL): string {
+  return url.pathname.replace(/^\/+/, '') + stripShareParam(url.search);
 }
 
 /**
@@ -283,7 +320,10 @@ export function createRelay(config: RelayConfig): Relay {
     }
 
     // 访客页面与资源
-    const shareId = url.searchParams.get('shareId') ?? '';
+    const queryShareId = url.searchParams.get('shareId') ?? '';
+    // 子资源请求不带 shareId：用页面加载时绑定的 cookie 解析。页面本身的请求总带
+    // shareId，会刷新这枚 cookie。
+    const shareId = queryShareId === '' ? readCookie(req.headers.cookie, VIEWER_SHARE_COOKIE) : queryShareId;
     if (shareId === '') return false;
 
     const actor = viewerActorOf(req);
@@ -304,14 +344,25 @@ export function createRelay(config: RelayConfig): Relay {
     const pageDeps = { tunnel, basePath: '', readTimeoutMs: 25_000, cache: assetCache, now };
 
     if (path === '/' || path === '/index.html') {
+      // 页面里的资源是相对路径，子资源请求不会再带 shareId；把当前分享绑到 cookie 上。
+      // 每次页面加载都刷新，浏览器里残留的旧分享会被这一页覆盖。
+      if (queryShareId !== '') {
+        res.setHeader(
+          'set-cookie',
+          buildSetCookie(VIEWER_SHARE_COOKIE, queryShareId, {
+            maxAgeSeconds: Math.floor(config.sessionTtlMs / 1000),
+            secure: isSecureRequest(req, config.trustProxy, config.publicUrl),
+          }),
+        );
+      }
       // sessionId 从 owner 的注册信息取，页面用它打开正确的会话
       const registration = tunnel.registrationOf(shareId);
       await handleViewerPage(req, res, shareId, registration?.sessionId ?? '', actor, pageDeps);
       return true;
     }
 
-    // 资源路径：去掉前导斜杠
-    const assetPath = path.replace(/^\/+/, '');
+    // 资源路径：pathname + 原查询串（插件 bundle 的模块列表在 query 里），只去掉 relay 自己的 shareId
+    const assetPath = viewerAssetPath(url);
     if (assetPath !== '') {
       await handleViewerAsset(req, res, shareId, assetPath, actor, pageDeps);
       return true;
