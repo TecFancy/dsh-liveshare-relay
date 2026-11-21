@@ -546,7 +546,13 @@ function statusText(status: number): string {
 }
 
 /** 进程入口。 */
-async function main(): Promise<void> {
+/**
+ * 启动 relay：读配置、开数据库、监听 HTTP/WS，直到收到 SIGTERM/SIGINT。
+ *
+ * 导出是为了让包内的 CLI 包装（bin/relay.js）显式调用；直接 `node lib/main.js`
+ * 运行时下面的守卫会自动调用一次。
+ */
+export async function main(): Promise<void> {
   let config: RelayConfig;
   try {
     config = loadConfig();

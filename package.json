@@ -1,22 +1,54 @@
 {
   "name": "dsh-liveshare-relay",
   "version": "0.1.0",
-  "description": "Self-hosted relay for DeepSeek Harness LiveShare sessions: owner authentication, per-share ACL, and opaque request forwarding",
+  "description": "Self-hosted relay for DeepSeek Harness LiveShare sessions: real owner login, per-share ACL, and opaque forwarding of viewer traffic",
   "type": "module",
   "license": "MIT",
-  "private": true,
+  "keywords": [
+    "dsh",
+    "deepseek",
+    "deepseek-harness",
+    "liveshare",
+    "session-share",
+    "session-sharing",
+    "relay",
+    "self-hosted",
+    "websocket",
+    "ai-agent"
+  ],
+  "main": "lib/main.js",
+  "bin": {
+    "dsh-liveshare-relay": "bin/relay.js"
+  },
+  "files": [
+    "bin",
+    "lib",
+    "deploy",
+    "docs",
+    "README.md",
+    "LICENSE"
+  ],
   "engines": {
     "node": ">=24.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TecFancy/dsh-liveshare-relay.git"
+  },
+  "homepage": "https://github.com/TecFancy/dsh-liveshare-relay#readme",
+  "bugs": {
+    "url": "https://github.com/TecFancy/dsh-liveshare-relay/issues"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "type-check": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "start": "node lib/main.js"
+    "start": "node lib/main.js",
+    "prepack": "npm run build"
   },
   "dependencies": {
-    "@deepseek-ai/dsh-experimental-liveshare-protocol": "0.2.2-rc.2",
+    "@deepseek-ai/dsh-experimental-liveshare-protocol": "0.2.2-rc.5",
     "ws": "^8.18.3"
   },
   "devDependencies": {

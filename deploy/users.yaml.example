@@ -1,0 +1,24 @@
+# users.yaml — relay accounts
+#
+# Generate a hash with:
+#   dsh-liveshare-relay hash-password 'your-password'
+#
+# Roles:
+#   owner  — may log in, authorize a DSH host, and publish shares
+#   viewer — may sign in to view shared sessions
+# One account may hold both roles (an owner usually also reads its own shares).
+users:
+  alice:
+    subjectId: alice
+    displayName: Alice
+    password: scrypt$<salt>$<hash>
+    roles:
+      - owner
+      - viewer
+
+  bob:
+    subjectId: bob
+    displayName: Bob
+    password: scrypt$<salt>$<hash>
+    roles:
+      - viewer

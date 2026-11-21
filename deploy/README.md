@@ -1,74 +1,60 @@
 # Deployment
 
-## 并行部署（推荐）
+The relay is a single Node process (Node >= 24) that only needs a writable data directory.
+Put a TLS reverse proxy in front of it; the relay does its own authentication.
 
-先在新端口跑起来，验证通过后再切换。
-
-### 1. 准备目录
-
-```sh
-sudo mkdir -p /data/disk/dsh-home/liveshare-relay
-sudo chown ubuntu:ubuntu /data/disk/dsh-home/liveshare-relay
-sudo chmod 700 /data/disk/dsh-home/liveshare-relay
-```
-
-### 2. 生成配置
+## 1. Install
 
 ```sh
-cp deploy/relay.env.example /data/disk/dsh-home/liveshare-relay/relay.env
-chmod 600 /data/disk/dsh-home/liveshare-relay/relay.env
-# 编辑 relay.env，填入 RELAY_SIGNING_SECRET
+sudo useradd --system --home /var/lib/dsh-liveshare-relay --shell /usr/sbin/nologin relay
+sudo mkdir -p /opt/dsh-liveshare-relay /etc/dsh-liveshare-relay /var/lib/dsh-liveshare-relay
+sudo chown relay:relay /var/lib/dsh-liveshare-relay
+sudo chmod 700 /var/lib/dsh-liveshare-relay
+
+# either from npm
+sudo npm install -g dsh-liveshare-relay
+sudo ln -s "$(npm root -g)/dsh-liveshare-relay" /opt/dsh-liveshare-relay
+
+# or from a checkout
+sudo rsync -a --exclude node_modules --exclude .git ./ /opt/dsh-liveshare-relay/
+cd /opt/dsh-liveshare-relay && npm ci --omit=dev && npm run build
 ```
 
-### 3. 建用户
+## 2. Configure
 
 ```sh
-cd /data/disk/dsh-runtime/dsh-liveshare-relay
-node -e "import('./lib/auth/users.js').then(m => m.hashPassword(process.argv[1]).then(console.log))" 'your-password'
+sudo cp deploy/relay.env.example /etc/dsh-liveshare-relay/relay.env
+sudo chmod 600 /etc/dsh-liveshare-relay/relay.env
+# edit RELAY_SIGNING_SECRET and RELAY_PUBLIC_URL
 ```
 
-把输出填进 `users.yaml`：
-
-```yaml
-users:
-  alice:
-    subjectId: alice
-    displayName: Alice
-    password: scrypt$<salt>$<hash>
-    roles:
-      - owner
-      - viewer
-```
-
-### 4. 部署代码
+Generate a password hash for `users.yaml`:
 
 ```sh
-sudo mkdir -p /data/disk/dsh-runtime/dsh-liveshare-relay
-sudo rsync -a --delete \
-  --exclude node_modules --exclude .git \
-  ./ /data/disk/dsh-runtime/dsh-liveshare-relay/
-cd /data/disk/dsh-runtime/dsh-liveshare-relay
-npm ci --omit=dev
-npm run build
+dsh-liveshare-relay hash-password 'your-password'
+sudo cp deploy/users.yaml.example /etc/dsh-liveshare-relay/users.yaml
+sudo chmod 600 /etc/dsh-liveshare-relay/users.yaml
+# paste the hash into users.yaml
 ```
 
-### 5. 装 systemd unit
+## 3. Run under systemd
 
 ```sh
 sudo cp deploy/dsh-liveshare-relay.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now dsh-liveshare-relay
-sudo systemctl status dsh-liveshare-relay
+curl -s http://127.0.0.1:8787/__liveshare/health
 ```
 
-### 6. Caddy 反代
+Adjust `User=`, `WorkingDirectory=`, `EnvironmentFile=` and `ReadWritePaths=` if you use
+different paths.
 
-在 `/etc/caddy/Caddyfile` 加：
+## 4. TLS reverse proxy (Caddy example)
 
 ```
-share.hi-ruofei.com {
+relay.example.com {
     encode zstd gzip
-    reverse_proxy 127.0.0.1:8788 {
+    reverse_proxy 127.0.0.1:8787 {
         header_up Host {host}
         header_up X-Forwarded-For {http.request.remote.host}
         header_up X-Forwarded-Proto {scheme}
@@ -81,51 +67,51 @@ sudo caddy validate --config /etc/caddy/Caddyfile
 sudo systemctl reload caddy
 ```
 
-**注意**：本 relay 自己做认证，**不需要** Caddy 的 Basic Auth。这与第三方 relay 不同——那个的 `owner-authorize` 无鉴权，必须靠反代兜底。
+Do **not** add HTTP Basic Auth in front of this relay: it authenticates owners itself
+(login + PKCE + signed credentials). A proxy-level password would only break the DSH
+share popup and does not add a second security boundary.
 
-### 7. 验证
+## 5. Point DSH at the relay
+
+In the DSH share dialog, enter the relay base URL (`https://relay.example.com`) once; the
+owner state file keeps it for later shares. The share link that DSH produces looks like
+`https://relay.example.com/?shareId=...`.
+
+## 6. Verify
 
 ```sh
-# 健康检查
-curl -s https://share.hi-ruofei.com/__liveshare/health
+# health
+curl -s https://relay.example.com/__liveshare/health
 
-# 匿名攻击必须失败
+# anonymous authorization must be refused
 curl -s -o /dev/null -w "%{http_code}\n" -X POST \
-  https://share.hi-ruofei.com/__liveshare/owner-authorize \
+  https://relay.example.com/__liveshare/owner-authorize \
   -d "state=s&code_challenge=c&instance=i&origin=http://a.com"
-# 期望 401
+# expect 401
 ```
 
-## 切换
+Then create a share in DSH, open the link in another browser, sign in as a viewer, and
+confirm the shared Session renders.
 
-1. 在 DSH 里点「分享」，把 relay 地址改成新地址
-2. 走一遍 owner 登录 → 授权 → 分享
-3. 用另一个浏览器登录 viewer，确认能看
-4. 确认无误后停掉旧 relay：
+## Upgrade and rollback
 
 ```sh
-sudo systemctl stop dsh-liveshare-relay   # 旧的第三方
-sudo systemctl disable dsh-liveshare-relay
+sudo npm install -g dsh-liveshare-relay@latest
+sudo systemctl restart dsh-liveshare-relay
 ```
 
-## 回滚
+Shares live in the relay's SQLite database and are re-registered by the owning DSH host on
+reconnect, so a relay restart does not invalidate links. Keep the data directory when
+rolling back: a newer schema is migrated forward in place (migrations are additive).
 
-旧 relay 的代码和数据都还在，随时可以切回：
+## Differences from `dsh-crossdesk-relay`
 
-```sh
-sudo systemctl start dsh-liveshare-relay
-```
-
-**注意**：分享不会迁移。切换后需要在 DSH 里重新分享。
-
-## 与第三方 relay 的差异
-
-| 项 | 第三方 `dsh-crossdesk-relay` | 本 relay |
+| Topic | `dsh-crossdesk-relay` | this relay |
 |---|---|---|
-| owner 认证 | **无**（任何人可拿凭据） | 真实登录 + PKCE |
-| 访客认证 | 自动 guest | 真实登录 |
-| 分享归属 | 无 | 数据库绑定 |
-| 限速 | 无 | 有 |
-| 缓存上限 | 无（实测 3.3GB） | 64MB |
-| 流并发上限 | 无 | 8/viewer, 64/share |
-| 源码可核对 | GitHub 404 | 本仓库 |
+| Owner authentication | none (anyone can obtain a 30-day credential) | real login + PKCE |
+| Viewer authentication | automatic guest | real login |
+| Share ownership | unbound | bound to the owner row |
+| Login rate limiting | none | yes |
+| Asset cache bound | none (observed 3.3 GB RSS) | 64 MB default |
+| Stream limits | none | bounded per viewer and per share |
+| Source available | library only | this repository |

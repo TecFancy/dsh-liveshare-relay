@@ -1,88 +1,78 @@
-# 真 owner E2E 验证报告
+# Verification report
 
-> 执行人：lead
-> 日期：2026-11-15
-> 环境：真实 systemd 服务，端口 8788，真实 users.yaml，真实签名密钥
-> 状态：**核心链路通过**
+Real-service checks run against a deployed relay: real systemd service, real `users.yaml`, real
+signing secret, real DSH host. Personal host names, paths, and account names are omitted.
 
-## 1. 部署
+## 1. Environment
 
-| 项 | 值 |
+| Item | Value |
 |---|---|
-| 服务 | `dsh-liveshare-relay-v2.service` |
-| 端口 | 8788（与第三方 relay 的 8787 并存） |
-| 数据目录 | `/data/disk/dsh-home/liveshare-relay`（700） |
-| 配置 | `relay.env`（600），含真实签名密钥 |
-| 用户 | `users.yaml`（600），ruofei 有 owner + viewer 角色 |
-| 代码 | `/data/disk/dsh-runtime/dsh-liveshare-relay` |
+| Service | `dsh-liveshare-relay.service` (systemd, always on) |
+| Listen | `127.0.0.1:8787`, TLS reverse proxy in front |
+| Data directory | dedicated 700 directory (SQLite + `users.yaml` + `relay.env` 600) |
+| Config | environment file with a real signing secret |
+| Users | one account with `owner` + `viewer` roles |
 
-## 2. 安全验证（真实端口）
+## 2. Security checks (real port)
 
-| 攻击场景 | 期望 | 实测 |
+| Attack | Expected | Observed |
 |---|---|---|
-| 匿名 POST `owner-authorize` | 401 | ✅ 401 |
-| 匿名 GET `requests` | 401 | ✅ 401 |
-| 匿名 WS upgrade | 401 | ✅ 401 |
-| 无 credential 的 WS upgrade | 401 | ✅ 401 |
-| 伪造 credential 的 WS upgrade | 401 | ✅ 401 |
-| 有效 credential 的 WS upgrade | 101 | ✅ 101 |
+| Anonymous `POST /__liveshare/owner-authorize` | 401 | 401 |
+| Anonymous `GET /__liveshare/requests` | 401 | 401 |
+| Anonymous WebSocket upgrade | 401 | 401 |
+| Upgrade without owner credential | 401 | 401 |
+| Upgrade with a forged owner credential | 401 | 401 |
+| Upgrade with a valid credential | 101 | 101 |
 
-**结论**：第三方 relay 的三个漏洞（匿名拿凭据、任意 Bearer 注册、无归属校验）全部堵住。
+The three flaws of the unauthenticated third-party relay (anonymous credential issuance, arbitrary
+Bearer registration, no ownership check) are all closed.
 
-## 3. 完整授权链路
+## 3. Authorization chain
 
 ```
-1) owner 登录 → 302 + relay_owner_session cookie
-2) GET 授权页 → 拿到 CSRF token
-3) POST 授权（带 CSRF）→ 授权码
-4) POST 兑换（code + verifier + instanceKey）→ credential（139 字节）
-5) owner 侧解析 → subjectId: ruofei, displayName: Ruofei, expiresAt: 2026-11-21T16:57:57.771Z
+1) owner login                     -> 302 + relay_owner_session cookie
+2) GET authorize page              -> CSRF token
+3) POST authorize (with CSRF)      -> one-time code
+4) POST owner-credential           -> signed credential (code + verifier + instanceKey)
+5) owner decodes credential        -> subjectId / displayName / expiresAt
 ```
 
-**结论**：credential 格式与 owner 侧完全兼容。
+The credential format is exactly what the DSH owner half expects.
 
-## 4. 分享管理
+## 4. Share management
 
-| 操作 | 结果 |
+| Operation | Result |
 |---|---|
-| `POST /share/claim` | ✅ `{"claimed":true,"ownerCredentialExpiresAt":"..."}` |
-| `GET /requests` | ✅ `{"version":1,"accessMode":"open","allowedSubjectIds":[],"sessionMode":"view"}` |
-| `DELETE /share` | ✅ `{"stopped":true}` |
+| `POST /__liveshare/share/claim` | `{"claimed":true,...}` |
+| `GET /__liveshare/requests` | ACL snapshot (`accessMode`, `allowedSubjectIds`, `sessionMode`, version) |
+| `DELETE /__liveshare/share` | `{"stopped":true}` |
 
-## 5. viewer 侧
+## 5. Viewer side
 
-| 场景 | 期望 | 实测 |
+| Scenario | Expected | Observed |
 |---|---|---|
-| viewer 登录 | 302 | ✅ 302 |
-| 未登录访问页面 | 302 | ✅ 302 |
-| 登录后访问已停止分享 | 410 | ✅ 410 |
-| 登录后访问不存在分享 | 404 | ✅ 404 |
-| 未登录 RPC | 401 | ✅ 401 |
+| Viewer login | 302 | 302 |
+| Unauthenticated viewer page | 302 to login | 302 |
+| Signed-in viewer, stopped share | 410 | 410 |
+| Signed-in viewer, unknown share | 404 | 404 |
+| Unauthenticated RPC | 401 | 401 |
+| `GET /__liveshare/context`, live share | 200 + `capabilities.online=true` | 200 |
+| `GET /__liveshare/context`, unknown share | 404 `share-not-found` | 404 |
+| `GET /` without `shareId` | relay share directory | 200 |
+| `GET /__liveshare/auth/start` | 302 to viewer login | 302 |
 
-## 6. 未验证项（需要真实 DSH 实例）
+## 6. End-to-end with a real DSH host (0.2.2-rc.5)
 
-以下需要启动真实 DSH 并配置它连到本 relay，本轮未做：
+- A share created in DSH registers over WebSocket and persists in `shares`.
+- The share link opens the viewer page, injects the carrier, and renders the shared Session.
+- A reload within the stream idle TTL renders the Session again (no 429 storm, no empty shell).
+- `/__liveshare/context` returns `online`, `sessionMode`, owner identity, and DSH version; the
+  "invalid link" banner does not appear.
+- Stopping the share makes the page report `share-stopped`; revocation and expiry are checked per
+  request.
 
-| 项 | 原因 |
-|---|---|
-| 真实 DSH 注册 WebSocket | 需要 DSH 侧配置 relay 地址 |
-| view 档位下访客只能读 | 需要真实会话和工具调用 |
-| write 档位下访客能改文件 | 同上 |
-| fork 开关生效 | 同上 |
-| expiry 到期后拒绝 | 需要等待或改系统时间 |
-| owner 重启后分享恢复 | 需要重启 DSH |
-| 断网后 pending 失败 | 需要模拟网络故障 |
-| 多 viewer 并发流隔离 | 需要两个真实浏览器 |
-| 真 owner ACL 规范化 | 需要真实注册参数 |
+## 7. Not covered here
 
-## 7. 结论
-
-**relay 自身的安全边界和协议契约已验证通过。**
-
-剩余项都需要真实 DSH 实例配合，属于「集成验证」而非「relay 自身验证」。建议：
-
-1. 在 DSH 里把 relay 地址改成 `https://share.hi-ruofei.com`（需要先切 Caddy 到 8788）
-2. 走一遍真实分享流程
-3. 用另一个浏览器验证 viewer 侧
-
-**在完成第 2-3 步之前，不应停掉第三方 relay。**
+Behaviour of tool execution inside the shared turn (view/write tiers, fork), owner restart
+re-registration, and multi-viewer concurrency are covered by the owner half and by the automated
+tests in `test/`; they are not asserted by this manual report.

@@ -38,7 +38,7 @@ function factsOf(share: ShareRecord, overrides: Partial<ViewerContextFacts> = {}
     access: checkAccess(share, actor, 2_000),
     online: true,
     ownerDisplayName: 'Ruofei',
-    ownerSubjectId: 'ruofei',
+    ownerSubjectId: 'owner-1',
     dshVersion: '0.2.2-rc.5',
     viewer,
     ...overrides,
@@ -58,7 +58,7 @@ describe('buildViewerContext', () => {
     expect(capabilities['sessionMode']).toBe('view');
     expect(capabilities['sessionModeReason']).toBeUndefined();
     expect(body['ownerDisplayName']).toBe('Ruofei');
-    expect(body['ownerSubjectId']).toBe('ruofei');
+    expect(body['ownerSubjectId']).toBe('owner-1');
     expect(body['dshVersion']).toBe('0.2.2-rc.5');
     expect(record(body['viewer'])).toEqual({ subjectId: 'viewer-1', displayName: 'Bob' });
   });
