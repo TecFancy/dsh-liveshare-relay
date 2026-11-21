@@ -19,13 +19,14 @@ Usage:
 
 Required environment:
   RELAY_SIGNING_SECRET    base64url secret, >= 32 bytes, signs owner credentials
-  RELAY_USERS_FILE        path to users.yaml with at least one "owner" role
 
 Common environment:
+  RELAY_USERS_FILE        path to users.yaml (default ./data/users.yaml); needs at least
+                          one user, and an "owner" role to authorize a DSH host
   RELAY_HOST              listen address (default 127.0.0.1)
   RELAY_PORT              listen port (default 8787)
   RELAY_DATABASE_PATH     SQLite file (default ./data/relay.db)
-  RELAY_PUBLIC_URL        public base URL, used for share links and Secure cookies
+  RELAY_PUBLIC_URL        public base URL, decides the Secure cookie flag
   RELAY_TRUST_PROXY       trust X-Forwarded-For / X-Forwarded-Proto (default false)
 
 Full configuration and deployment notes: https://github.com/TecFancy/dsh-liveshare-relay

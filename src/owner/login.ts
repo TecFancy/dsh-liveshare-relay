@@ -8,8 +8,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { readForm, sendHtml, sendRedirect, isSecureRequest, clientIp } from '../http/index.js';
 import { COOKIE_NAMES, buildSetCookie, buildClearCookie, readCookie, type SessionService } from '../auth/session.js';
-import { verifyPassword, type UserDirectory } from '../auth/users.js';
+import { verifyPassword, DUMMY_PASSWORD_HASH, type UserDirectory } from '../auth/users.js';
 import type { RateLimiter } from '../auth/rate-limit.js';
+import { safeReturnTo } from '../auth/redirect.js';
 
 /** 登录端点的依赖。 */
 export interface LoginDeps {
@@ -101,16 +102,6 @@ function escapeHtml(value: string): string {
 }
 
 /**
- * 只接受站内相对路径，防止开放重定向。
- * @param value - 待校验的路径。
- * @returns 安全的路径，非法时返回 `/`。
- */
-function safeReturnTo(value: string): string {
-  if (value === '' || !value.startsWith('/') || value.startsWith('//') || value.includes('\\')) return '/';
-  return value;
-}
-
-/**
  * 处理 `GET /__liveshare/owner-login`：渲染登录页。
  */
 export function handleLoginPage(req: IncomingMessage, res: ServerResponse, url: URL, deps: LoginDeps): void {
@@ -155,8 +146,14 @@ export async function handleLoginSubmit(
   const returnTo = safeReturnTo(form['returnTo'] ?? '/');
 
   const user = deps.users.find(userId);
-  // 用户不存在和密码错误返回同样的错误，不泄露用户是否存在
-  const ok = user === undefined ? false : await verifyPassword(password, user.passwordHash);
+  // 用户不存在和密码错误返回同样的错误；未知用户也要跑一次 scrypt，
+  // 否则「存在」比「不存在」慢一个数量级，计时就能枚举用户名。
+  let ok = false;
+  if (user === undefined) {
+    await verifyPassword(password, DUMMY_PASSWORD_HASH);
+  } else {
+    ok = await verifyPassword(password, user.passwordHash);
+  }
   if (!ok || user === undefined) {
     deps.limiter.recordFailure(ip, now);
     sendHtml(res, 401, renderLoginPage({ error: 'Invalid user or password.', returnTo }));

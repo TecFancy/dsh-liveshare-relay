@@ -7,23 +7,28 @@ Put a TLS reverse proxy in front of it; the relay does its own authentication.
 
 ```sh
 sudo useradd --system --home /var/lib/dsh-liveshare-relay --shell /usr/sbin/nologin relay
-sudo mkdir -p /opt/dsh-liveshare-relay /etc/dsh-liveshare-relay /var/lib/dsh-liveshare-relay
+sudo mkdir -p /etc/dsh-liveshare-relay /var/lib/dsh-liveshare-relay
 sudo chown relay:relay /var/lib/dsh-liveshare-relay
 sudo chmod 700 /var/lib/dsh-liveshare-relay
 
-# either from npm
+# either from npm (recommended) — /opt/dsh-liveshare-relay must NOT exist yet,
+# otherwise `ln -s` creates the link *inside* it and systemd cannot find lib/main.js
 sudo npm install -g dsh-liveshare-relay
-sudo ln -s "$(npm root -g)/dsh-liveshare-relay" /opt/dsh-liveshare-relay
+sudo ln -s "$(sudo npm root -g)/dsh-liveshare-relay" /opt/dsh-liveshare-relay
+test -f /opt/dsh-liveshare-relay/lib/main.js && echo "entrypoint ok"
 
-# or from a checkout
+# or from a checkout — `npm run build` needs typescript, so install dev deps first
 sudo rsync -a --exclude node_modules --exclude .git ./ /opt/dsh-liveshare-relay/
-cd /opt/dsh-liveshare-relay && npm ci --omit=dev && npm run build
+cd /opt/dsh-liveshare-relay && sudo npm ci && sudo npm run build && sudo npm prune --omit=dev
 ```
 
 ## 2. Configure
 
+`deploy/` ships with the package, so the commands below work either from a checkout or
+from the installed copy at `/opt/dsh-liveshare-relay/deploy`.
+
 ```sh
-sudo cp deploy/relay.env.example /etc/dsh-liveshare-relay/relay.env
+sudo cp /opt/dsh-liveshare-relay/deploy/relay.env.example /etc/dsh-liveshare-relay/relay.env
 sudo chmod 600 /etc/dsh-liveshare-relay/relay.env
 # edit RELAY_SIGNING_SECRET and RELAY_PUBLIC_URL
 ```
@@ -31,23 +36,26 @@ sudo chmod 600 /etc/dsh-liveshare-relay/relay.env
 Generate a password hash for `users.yaml`:
 
 ```sh
-dsh-liveshare-relay hash-password 'your-password'
-sudo cp deploy/users.yaml.example /etc/dsh-liveshare-relay/users.yaml
-sudo chmod 600 /etc/dsh-liveshare-relay/users.yaml
-# paste the hash into users.yaml
+sudo cp /opt/dsh-liveshare-relay/deploy/users.yaml.example /etc/dsh-liveshare-relay/users.yaml
+dsh-liveshare-relay hash-password 'your-password'   # paste the output into users.yaml
+# systemd reads relay.env as root, but the relay process reads users.yaml as User=relay:
+sudo chown root:relay /etc/dsh-liveshare-relay/users.yaml
+sudo chmod 640 /etc/dsh-liveshare-relay/users.yaml
+test -r /etc/dsh-liveshare-relay/users.yaml && echo "readable by you; systemd user needs 'relay' group"
 ```
 
 ## 3. Run under systemd
 
 ```sh
-sudo cp deploy/dsh-liveshare-relay.service /etc/systemd/system/
+sudo cp /opt/dsh-liveshare-relay/deploy/dsh-liveshare-relay.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now dsh-liveshare-relay
 curl -s http://127.0.0.1:8787/__liveshare/health
 ```
 
-Adjust `User=`, `WorkingDirectory=`, `EnvironmentFile=` and `ReadWritePaths=` if you use
-different paths.
+The unit uses `WorkingDirectory=/opt/dsh-liveshare-relay` and the relative entry point
+`lib/main.js`, which works for both the symlink and the copy layout above. Adjust `User=`,
+`WorkingDirectory=`, `EnvironmentFile=` and `ReadWritePaths=` if you use different paths.
 
 ## 4. TLS reverse proxy (Caddy example)
 

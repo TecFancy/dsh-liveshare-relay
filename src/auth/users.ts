@@ -183,6 +183,16 @@ export async function hashPassword(password: string): Promise<string> {
 }
 
 /**
+ * 未知用户时用来「陪跑」一次 scrypt 的哈希。
+ *
+ * 登录失败分支如果对未知用户直接返回，响应时间会比重算一次 scrypt 的「密码错误」
+ * 快一个数量级，攻击者据此可以枚举用户名。两边都跑一次 scrypt 就没有这个差值。
+ * 值由 `hashPassword('dsh-liveshare-relay-dummy-password')` 生成，密码本身无意义。
+ */
+export const DUMMY_PASSWORD_HASH =
+  'scrypt$Cv3vntarZzhajNYGyc0Tpw$FG9x5D6AIcFMUqATTIejRcHpYd0pg6cDL5ZuOZiKppI8rIt2LUQQ7xi5uWr0qIAPTJFI0kA4JyXpFqeFXtYoXA';
+
+/**
  * 校验密码。
  *
  * 任何解析失败都返回 false，不抛错——调用方不应该能从异常里区分

@@ -3,7 +3,8 @@
  */
 
 import { createServer, type Server } from 'node:http';
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { loadConfig, ConfigError, type RelayConfig } from './config/index.js';
 import { openStores, hashToken, type Stores } from './store/index.js';
@@ -24,7 +25,8 @@ import { AssetCache } from './viewer/cache.js';
 import { checkAccess, statusForReason } from './viewer/access.js';
 import { handleViewerContext, type ViewerPrincipal } from './viewer/context.js';
 import { handleShareDirectory, redirectToViewerLogin } from './viewer/directory.js';
-import { handleViewerLoginPage, handleViewerLoginSubmit, safeReturnTo, type ViewerLoginDeps } from './viewer/login.js';
+import { handleViewerLoginPage, handleViewerLoginSubmit, type ViewerLoginDeps } from './viewer/login.js';
+import { safeReturnTo } from './auth/redirect.js';
 import { COOKIE_NAMES, buildSetCookie, readCookie } from './auth/session.js';
 
 /**
@@ -53,6 +55,8 @@ export interface Relay {
   readonly stores: Stores;
   readonly users: UserDirectory;
   readonly sessions: SessionService;
+  /** 登录限速器；暴露出来是为了让下面的定时清理能 prune 掉过期桶。 */
+  readonly limiter: RateLimiter;
   readonly tunnel: TunnelManager;
   readonly streams: StreamTracker;
   readonly server: Server;
@@ -502,6 +506,7 @@ export function createRelay(config: RelayConfig): Relay {
     stores,
     users,
     sessions,
+    limiter: loginLimiter,
     tunnel,
     streams,
     server,
@@ -577,12 +582,18 @@ export async function main(): Promise<void> {
 
   const { host, port } = await relay.listen();
   process.stdout.write(`relay listening on http://${host}:${String(port)}\n`);
+  if (!config.publicUrl.startsWith('https://')) {
+    process.stderr.write(
+      'relay: RELAY_PUBLIC_URL is not https, so session cookies are issued without the Secure flag\n',
+    );
+  }
 
   // 定期清理：过期 session、授权码、限速空桶、审计保留期。
   // 不清理会让内存和数据库无限增长——第三方 relay 的 shares.json 就是这么烂掉的。
   const pruneTimer = setInterval(() => {
     const now = Date.now();
     relay.sessions.prune(now);
+    relay.limiter.prune(now);
     relay.stores.authCodes.prune(now);
     relay.stores.sessions.prune(now);
     relay.stores.audit.prune(now - 90 * 24 * 3600_000);
@@ -620,6 +631,27 @@ export async function main(): Promise<void> {
   });
 }
 
-if (process.argv[1] !== undefined && import.meta.url === `file://${process.argv[1]}`) {
+/**
+ * 判断本模块是否被当作进程入口直接运行。
+ *
+ * 不能拿 `import.meta.url` 和 `` `file://${process.argv[1]}` `` 直接比字符串：
+ * Node 的 ESM loader 会把符号链接解析成真实路径，而 `argv[1]` 保留调用时的路径，
+ * 于是「装到 /opt 再 symlink 到 lib/main.js」这种常规部署下守卫静默失效、进程以
+ * 退出码 0 结束（systemd 上看不出错，只会无限重启）。路径里带空格或非 ASCII 时，
+ * 手工拼 `file://` 也会失配。这里统一走 `realpathSync` + `pathToFileURL`。
+ * @returns 是否应调用 {@link main}。
+ */
+function isEntryPoint(): boolean {
+  const entry = process.argv[1];
+  if (entry === undefined || entry === '') return false;
+  try {
+    return pathToFileURL(realpathSync(entry)).href === import.meta.url;
+  } catch {
+    // argv[1] 指向不存在的路径时不要拖垮启动流程，交给 `node <path>` 自己报错。
+    return false;
+  }
+}
+
+if (isEntryPoint()) {
   void main();
 }

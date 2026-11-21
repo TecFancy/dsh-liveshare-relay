@@ -21,7 +21,8 @@ no anonymous viewer path.
 ## Features
 
 - Owner login (password, scrypt) + PKCE authorization; short-lived single-use codes.
-- Viewer login with separate cookie/session domain; every request re-checks the share ACL.
+- Viewer login with a separate cookie name and session scope on the same origin; every request
+  re-checks the share ACL.
 - `open` (any signed-in viewer) and `selected` (allowlist) share modes, `view` / `write` tiers,
   fork switch, share expiry.
 - Opaque forwarding of `call` / `stream-*` frames and page assets; the relay never parses tool
@@ -36,8 +37,9 @@ no anonymous viewer path.
 ## Requirements
 
 - Node.js **>= 24** (uses the built-in `node:sqlite`)
-- A `users.yaml` with at least one `owner` role
-- A TLS reverse proxy in front (Caddy/nginx); the relay itself only speaks HTTP on loopback
+- A `users.yaml` with at least one user; an account needs the `owner` role to authorize a DSH host
+- A TLS reverse proxy in front (Caddy/nginx) — the default bind is loopback and the relay speaks
+  plain HTTP, so a non-loopback `RELAY_HOST` publishes it without TLS
 
 ## Install
 
@@ -58,15 +60,15 @@ npx dsh-liveshare-relay --help
 # 1. signing secret (base64url, >= 32 bytes)
 export RELAY_SIGNING_SECRET="$(node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))")"
 
-# 2. users.yaml
+# 2. users.yaml (the hash must be the real output, not the placeholder)
 mkdir -p ./data
-dsh-liveshare-relay hash-password 'owner-password'
-cat > ./data/users.yaml <<'YAML'
+HASH="$(dsh-liveshare-relay hash-password 'owner-password')"
+cat > ./data/users.yaml <<YAML
 users:
   alice:
     subjectId: alice
     displayName: Alice
-    password: scrypt$<salt>$<hash>
+    password: "$HASH"
     roles:
       - owner
       - viewer
@@ -84,19 +86,23 @@ and produces links of the form `https://relay.example.com/?shareId=...`.
 
 ## Configuration
 
-All configuration is environment variables. The relay refuses to start when a required value is
-missing or invalid; it never falls back to an insecure default.
+All configuration is environment variables. Required values are validated at startup and the relay
+refuses to start when one is missing or invalid.
+
+Optional values are not guessed: if `RELAY_PUBLIC_URL` is empty (or not `https://`) the session
+cookies are issued without the `Secure` flag, which only matters if the relay is reached over plain
+HTTP.
 
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
-| `RELAY_SIGNING_SECRET` | yes | — | base64url, >= 32 bytes. Signs owner credentials and session tokens. |
+| `RELAY_SIGNING_SECRET` | yes | — | base64url, >= 32 bytes. Signs owner credentials. Sessions are random tokens stored as SHA-256 hashes, so rotating this does not invalidate them. |
 | `RELAY_USERS_FILE` | no | `./data/users.yaml` | User directory |
 | `RELAY_DATABASE_PATH` | no | `./data/relay.db` | SQLite database file |
 | `RELAY_HOST` | no | `127.0.0.1` | Listen address |
 | `RELAY_PORT` | no | `8787` | Listen port |
-| `RELAY_PUBLIC_URL` | no | — | Public base URL, used for share links and cookie `Secure` |
+| `RELAY_PUBLIC_URL` | no | — | Public base URL; decides the `Secure` cookie flag. The relay does not build share links, DSH does. |
 | `RELAY_TRUST_PROXY` | no | `false` | Trust `X-Forwarded-For` / `X-Forwarded-Proto` |
-| `RELAY_RELEASE_ID` | no | package version | Reported by `/health` as `release_id` |
+| `RELAY_RELEASE_ID` | no | package version | Reported by `/health` and `/__liveshare/health` as `release_id` |
 | `RELAY_STREAM_IDLE_TTL_MS` | no | `90000` | Must be < 120000 (the owner's own TTL) |
 | `RELAY_MAX_STREAMS_PER_VIEWER` | no | `64` | Tracked streams per viewer (LRU eviction, then hard limit) |
 | `RELAY_MAX_STREAMS_PER_SHARE` | no | `256` | Hard per-share stream ceiling |
@@ -123,8 +129,11 @@ users:
       - viewer
 ```
 
-Generate the hash with `dsh-liveshare-relay hash-password 'your-password'`. `owner` may authorize
-a DSH host and publish shares; `viewer` may sign in to read them. One account can hold both.
+Generate the hash with `dsh-liveshare-relay hash-password 'your-password'` and paste the whole
+output into `password:` — the file above is a format sketch, the literal `scrypt$<salt>$<hash>` will
+not authenticate. `owner` may authorize a DSH host and publish shares; `viewer` may sign in to read
+them. One account can hold both. Startup only needs at least one user; the `owner` role is checked
+at login time.
 
 ## How it works
 
@@ -157,7 +166,9 @@ WebSocket upgrades are forwarded (Caddy does this by default).
 - **No anonymous credentials.** `/__liveshare/owner-authorize` requires an owner session and CSRF;
   codes are single-use and PKCE (S256) bound.
 - **Credentials are signed and hashed.** The DSH owner can decode the payload for display, while the
-  relay stores only a hash and can revoke it.
+  relay stores only a SHA-256 hash. The store has a revoke operation and a revoked-at column, but
+  `0.1.x` exposes no endpoint or CLI to invoke it, so revocation is currently a schema capability
+  rather than a feature.
 - **Viewer identity is asserted by the relay**, never taken from the request body; share ownership
   is checked on WebSocket registration, so one owner cannot hijack another's share id.
 - **Viewer reads are re-authorized per request**; stopping a share or revoking a viewer takes effect
@@ -177,7 +188,8 @@ DSH. Two relay-owned surfaces help navigation:
   shares. DSH's "back to share list" and brand links target it.
 - `GET /__liveshare/context` tells the page its state. Stopped/expired/denied shares are reported as
   `200` with `capabilities.sessionModeReason` because the rc.5 client only maps `404`/`401` statuses
-  itself; denied responses are redacted to the reason and the reader's own identity.
+  itself; denied responses are redacted to the reason, the share's access tier, and the reader's own
+  identity — never the owner's name, the allowlist, or the online flag.
 
 Plugin panels that call owner-only host routes (for example a third-party subscription manager that
 registers raw `/api/...` fetch routes) cannot be authorized by LiveShare; the owner refuses them and
@@ -186,12 +198,18 @@ can be exposed to viewers, and only when the share enables plugin access.
 
 ## Development
 
+These commands need a checkout: the published package ships `lib/`, `bin/`, `deploy/` and the docs,
+but not `src/`, `test/` or the `tsconfig` files.
+
 ```sh
 npm install
 npm run type-check
 npm test
 npm run build
 ```
+
+`npm test` runs the unit suite; the browser popup test lives in `test/browser-popup.e2e.ts` and is
+run separately.
 
 The relay deliberately does not import Cordis or run inside a Cordis composition. The protocol
 package (`@deepseek-ai/dsh-experimental-liveshare-protocol`) is used only for frame codecs, identity

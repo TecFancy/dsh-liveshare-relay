@@ -1,6 +1,6 @@
 {
   "name": "dsh-liveshare-relay",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Self-hosted relay for DeepSeek Harness LiveShare sessions: real owner login, per-share ACL, and opaque forwarding of viewer traffic",
   "type": "module",
   "license": "MIT",
@@ -17,6 +17,8 @@
     "ai-agent"
   ],
   "main": "lib/main.js",
+  "types": "lib/main.d.ts",
+  "author": "TecFancy",
   "bin": {
     "dsh-liveshare-relay": "bin/relay.js"
   },

@@ -874,6 +874,30 @@ describe('viewer 重新登录入口（/__liveshare/auth/start）', () => {
   });
 });
 
+describe('owner 登录的 returnTo 校验', () => {
+  it('已登录 owner 打开 owner-login 时，控制字符构造的 returnTo 不会跨站跳转', async () => {
+    for (const raw of ['%2F%09%2Fevil.example', '%2F%0A%2Fevil.example', '%2F%0D%2Fevil.example', '%2F%5Cevil.example']) {
+      const res = await fetch(`${baseUrl}/__liveshare/owner-login?returnTo=${raw}`, {
+        headers: { cookie: `relay_owner_session=${ownerCookie}` },
+        redirect: 'manual',
+      });
+      expect(res.status).toBe(302);
+      expect(res.headers.get('location')).toBe('/');
+    }
+  });
+
+  it('登录失败时回显的 returnTo 已被清洗（表单回填不藏外站地址）', async () => {
+    const res = await fetch(`${baseUrl}/__liveshare/owner-login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ user: 'alice', password: 'wrong', returnTo: '/\t/evil.example' }),
+      redirect: 'manual',
+    });
+    expect(res.status).toBe(401);
+    expect(await res.text()).toContain('name="returnTo" value="/"');
+  });
+});
+
 describe('CSRF 防护', () => {
   it('缺 CSRF token 的授权提交被拒绝', async () => {
     const res = await fetch(`${baseUrl}/__liveshare/owner-authorize`, {
