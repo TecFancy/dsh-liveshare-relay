@@ -25,6 +25,13 @@ must fail closed rather than guess.
 | `accessMode` runtime values | `open`, `selected` only; `approval` is retired and maps to `selected` | `owner-persistence.ts:254-255` |
 | Registration query params | `shareId`, `sessionId`, `protocolVersion`, `capabilities`, `allowedSubjectId` (repeatable), … | `registration-url.ts` |
 | Rejection timing | must be an HTTP status **before** the 101 | `tunnel-protocol.ts` comment |
+| `GET /__liveshare/context` | relay answers, not the owner: `200` with `capabilities.{online,sessionMode,sessionModeReason?,fork,ownerDisplayName?}` + `ownerDisplayName?` + `ownerSubjectId?` + `dshVersion?` + `viewer.{subjectId,displayName}`; `401 {error}` unauthenticated; `404 {error}` unknown share | `dsh-experimental-liveshare@0.2.2-rc.5` `src/client/viewer-context.ts` + `viewer-status.ts`; verified live 2026-11-21 against share.hi-ruofei.com |
+| Viewer state codes in `context` | stopped/expired/denied must be `200` + `capabilities.sessionModeReason` = `share-stopped` / `share-expired` / `viewer-not-authorized`; a `410` or `403` leaves the page at `connecting` because the client only maps `404` and `401` | `viewer-status.ts` `SHARE_END_STATES`, `viewer-capabilities.ts` `PAGE_WIDE_REFUSALS`, `locales.ts` `viewer.reason.*` |
+| `GET /__liveshare/auth/start` | viewer sign-in entry the client builds (`viewer-session-plugin.ts`); relay aliases it to its own viewer login with the same `returnTo` | `src/client/viewer-session-plugin.ts:71-77` |
+| Context read cadence | every page mount and every share re-read; `capabilities.online` must be computed per read, never cached | `viewer-session-plugin.ts` `readViewerContext` call sites |
+| Context redaction for denied readers | stopped/expired/ACL-denied readers get only `capabilities.{sessionMode,sessionModeReason}` + `viewer`; owner name, DSH version, online state and fork switch are omitted | `viewer-status.ts` reads only the reason; the rest is display-only |
+| `stream-cancel` authorization | owner answers `viewerReadOnlyAnswer` unless the cancel comes from the stream's original actor (`sameActor`); the relay therefore stores the opening actor with every tracked stream and cancels as that actor | `viewer-dispatch.ts` `case 'stream-cancel'` |
+| Stream id collisions | stream ids belong to the opening page; the owner lets a later open of the same id replace the earlier one; the relay rejects a cross-viewer same-id open with `409 stream-conflict` instead of transferring ownership | `viewer-dispatch.ts` "the older one loses its stream to this open" |
 
 ## Unverified
 
@@ -36,7 +43,7 @@ These are not implemented yet. Each must be resolved before the phase that needs
 | `audit` response schema | The owner parses it into a share audit view | P2 | `owner-share-operations.ts:791-805` + `readShareAudit` |
 | `ownerProviderId` / `ownerTenantId` → identity key | Wrong normalization silently admits or denies the wrong viewer | P2 | Read `relay-authority.ts` `accessSummaryForAcl`; test with a real owner |
 | Stream EOF semantics | A viewer page needs to know when a stream ended normally | P3 | `viewer-lifecycle.ts` stream release paths |
-| Viewer state → HTTP status mapping | Each refusal must carry its own status and code | P3 | `viewer-states.ts` `VIEWER_STATE_ANSWERS` |
+| Viewer RPC refusal statuses | Each refusal must carry its own status and code | P3 | `viewer-read.ts` / `viewer-dispatch.ts` refusal paths; compare `statusForReason` |
 | `capabilities` response format | The owner compares declared capabilities | P2 | `tunnel-supervision.ts` probe paths |
 | Owner-authorize remaining form fields | The GET page must render what the owner's popup expects | P2 | `owner-authorization.ts` + a real owner login |
 

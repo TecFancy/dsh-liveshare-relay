@@ -71,7 +71,31 @@ export async function handleViewerRpc(
   const viewerKey = `${actor.providerId}:${actor.tenantId}:${actor.subjectId}`;
   const streamId = typeof record['id'] === 'number' ? record['id'] : 0;
   if (op === 'stream-open') {
-    if (!deps.streams.open(shareId, viewerKey, streamId, deps.now())) {
+    // 整个 open 只取一次时间：先按空闲 TTL 清过期流（并通知 owner），再判断 id 冲突和配额。
+    // 分开取时间的话，两次 Date.now() 之间跨过 TTL 的记录会被 open() 内部的兜底 prune
+    // 悄悄删掉、发出不出去取消；也避免过期记录把「可复用的 id」误判成 409。
+    const now = deps.now();
+    for (const expired of deps.streams.prune(now)) {
+      // owner 的 stream-cancel 校验 sameActor：必须用开这条流的原 actor 发。
+      void deps.tunnel
+        .forward(expired.shareId, { op: 'stream-cancel', id: expired.id }, expired.actor ?? actor)
+        .catch(() => undefined);
+    }
+    // 别的访客占着同一个流 id：答 409，而不是 429（不是配额问题），也不改归属
+    if (deps.streams.conflict(shareId, viewerKey, streamId)) {
+      sendJson(res, 409, { error: 'stream-conflict' });
+      return;
+    }
+    const opened = deps.streams.open(shareId, viewerKey, streamId, now, {
+      actor,
+      onEvict: (evictedId) => {
+        // 淘汰只删 relay 的本地记录；owner 那边还挂着这条流，要等它自己的 120s 空闲 TTL。
+        // 顺手发一帧 stream-cancel 让 owner 立刻回收——best-effort，失败也不影响新流。
+        // 被淘汰的流一定属于同一访客（见 StreamTracker.open），所以用当前 actor 即可。
+        void deps.tunnel.forward(shareId, { op: 'stream-cancel', id: evictedId }, actor).catch(() => undefined);
+      },
+    });
+    if (!opened) {
       sendJson(res, 429, { error: 'too-many-streams' });
       return;
     }

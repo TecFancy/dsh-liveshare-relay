@@ -85,7 +85,7 @@ export class AssetCache {
   }
 
   /**
-   * 清空一个分享的全部缓存（分享停止时）。
+   * 清空一个分享的全部缓存（分享停止或 owner 重连时：index 与 bundle 哈希都可能变）。
    * @param shareId - 分享 id。
    */
   clearShare(shareId: string): void {

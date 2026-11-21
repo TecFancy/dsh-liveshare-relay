@@ -21,7 +21,8 @@ import { handleViewerRpc } from './viewer/rpc.js';
 import { StreamTracker } from './viewer/streams.js';
 import { AssetCache } from './viewer/cache.js';
 import { checkAccess, statusForReason } from './viewer/access.js';
-import { handleViewerLoginPage, handleViewerLoginSubmit, type ViewerLoginDeps } from './viewer/login.js';
+import { handleViewerContext, type ViewerPrincipal } from './viewer/context.js';
+import { handleViewerLoginPage, handleViewerLoginSubmit, safeReturnTo, type ViewerLoginDeps } from './viewer/login.js';
 import { COOKIE_NAMES, buildSetCookie, readCookie } from './auth/session.js';
 
 /** 运行中的 Relay 实例。 */
@@ -190,7 +191,11 @@ export function createRelay(config: RelayConfig): Relay {
 
     wss.handleUpgrade(req, socket, head, (ws: WebSocket) => {
       tunnel.register(ws, registration, gatewayToken);
-      // 注册时补全分享记录（claim 可能只创建了占位）
+      // 注册时补全分享记录（claim 可能只创建了占位）。
+      // 已停止的分享不能被重连复活：stop 是终态，owner 重新分享会拿到新的 shareId。
+      // 同理 createdAt 保持首次创建时间，避免每次重连都重置。
+      // 重新读一次而不是复用上面的归属校验结果：101 握手期间 stop 可能已经落库。
+      const currentShare = stores.shares.get(registration.shareId);
       const owner = stores.owners.get(authResult.ownerId);
       if (owner !== undefined) {
         stores.shares.create({
@@ -203,11 +208,14 @@ export function createRelay(config: RelayConfig): Relay {
           allowsFork: registration.allowsFork,
           allowedSubjectIds: registration.allowedSubjectIds,
           expiresAt: registration.expiresAt === undefined ? undefined : Date.parse(registration.expiresAt),
-          stopped: false,
-          createdAt: now(),
+          stopped: currentShare?.stopped ?? false,
+          createdAt: currentShare?.createdAt ?? now(),
           accessVersion: 1,
         });
       }
+      // owner 重连意味着它可能刚升级过：index 文档和 bundle 哈希都会变，
+      // 继续用旧缓存会让页面引用已经不存在的老资源。
+      assetCache.clearShare(registration.shareId);
       stores.audit.record({
         at: now(),
         event: 'owner.registered',
@@ -264,6 +272,23 @@ export function createRelay(config: RelayConfig): Relay {
       return;
     }
 
+    // DSH viewer 客户端的「重新登录」入口。
+    // 客户端只知道 `/__liveshare/auth/start`（viewer-session-plugin.ts 拼出的地址），
+    // relay 的登录页在 `/__liveshare/viewer-login`；这里只做一次带 returnTo 的跳转。
+    if (path === '/__liveshare/auth/start') {
+      if (req.method !== 'GET') {
+        sendText(res, 405, 'method not allowed');
+        return;
+      }
+      const returnTo = safeReturnTo(url.searchParams.get('returnTo') ?? '/');
+      res.writeHead(302, {
+        location: `/__liveshare/viewer-login?returnTo=${encodeURIComponent(returnTo)}`,
+        'cache-control': 'no-store',
+      });
+      res.end();
+      return;
+    }
+
     // owner 协议端点
     // 先确保 owner 记录存在（授权码和分享的外键目标），再交给端点处理
     const sessionUserId = currentOwnerId(req, loginDeps);
@@ -292,6 +317,33 @@ export function createRelay(config: RelayConfig): Relay {
     url: URL,
   ): Promise<boolean> {
     const path = url.pathname;
+
+    // viewer 上下文：页面状态（mode、原因、分享者/读者身份）的唯一来源。
+    // 必须排在页面/资源兜底之前，否则会被当成一个不存在的前端资源答 404，
+    // 而 DSH 客户端把 404 显示成「链接无效」。
+    if (path === '/__liveshare/context') {
+      const principal = viewerPrincipalOf(req);
+      if (principal === undefined) {
+        // 401 而不是 302：客户端 fetch 会跟随 302，跟随后的登录页 HTML 解析失败，
+        // 会被它判成「服务不可用」而不是「需要重新登录」。
+        sendJson(res, 401, { error: 'sign-in-expired' });
+        return true;
+      }
+      handleViewerContext(req, res, url, principal, {
+        shareOf: (id) => stores.shares.get(id),
+        ownerOf: (ownerId) => stores.owners.get(ownerId),
+        // 每次都重算：owner 掉线后页面必须立刻读到离线
+        onlineOf: (id) => tunnel.registrationOf(id) !== undefined,
+        registrationOf: (id) => {
+          const registration = tunnel.registrationOf(id);
+          return registration === undefined
+            ? undefined
+            : { ownerDisplayName: registration.ownerDisplayName, dshVersion: registration.dshVersion };
+        },
+        now,
+      });
+      return true;
+    }
 
     // 访客 RPC
     if (path === '/__share/rpc') {
@@ -372,18 +424,31 @@ export function createRelay(config: RelayConfig): Relay {
   }
 
   /**
-   * 从 viewer session 构造 actor。
+   * 从 viewer session 构造读者身份和展示名。
    *
-   * actor 由 relay 构造，绝不来自请求体——这是防身份冒用的关键。
+   * 身份由 relay 构造，绝不来自请求体——这是防身份冒用的关键；展示名只给页面用，
+   * 不参与任何授权判断。
    */
-  function viewerActorOf(req: import('node:http').IncomingMessage): { providerId: string; tenantId: string; subjectId: string } | undefined {
+  function viewerPrincipalOf(req: import('node:http').IncomingMessage): ViewerPrincipal | undefined {
     const token = readCookie(req.headers.cookie, COOKIE_NAMES.viewer);
     if (token === '') return undefined;
     const record = sessions.verify(token, 'viewer', now());
     if (record === undefined) return undefined;
     const user = users.find(record.userId);
     if (user === undefined) return undefined;
-    return { providerId: 'relay', tenantId: 'default', subjectId: user.subjectId };
+    return {
+      actor: { providerId: 'relay', tenantId: 'default', subjectId: user.subjectId },
+      displayName: user.displayName,
+    };
+  }
+
+  /**
+   * 从 viewer session 构造 actor。
+   *
+   * actor 由 relay 构造，绝不来自请求体——这是防身份冒用的关键。
+   */
+  function viewerActorOf(req: import('node:http').IncomingMessage): { providerId: string; tenantId: string; subjectId: string } | undefined {
+    return viewerPrincipalOf(req)?.actor;
   }
 
   return {
@@ -472,13 +537,15 @@ async function main(): Promise<void> {
     // 空闲超时的流：通过 RPC 通知 owner 取消，而不是 tunnel.cancel。
     // tunnel.cancel 取消的是 pending 请求（按 tunnel 自己的 id 编号），
     // 和 stream id 是两套编号，混用会取消掉无关的请求。
+    // 必须用开这条流的原 actor：owner 的 stream-cancel 校验 sameActor，
+    // 用 relay 自己的合成身份发会被拒绝（viewer-dispatch.ts）。
     for (const expired of relay.streams.prune(now)) {
       void relay.tunnel
-        .forward(expired.shareId, { op: 'stream-cancel', id: expired.id }, {
-          providerId: 'relay',
-          tenantId: 'default',
-          subjectId: 'relay-pruner',
-        })
+        .forward(
+          expired.shareId,
+          { op: 'stream-cancel', id: expired.id },
+          expired.actor ?? { providerId: 'relay', tenantId: 'default', subjectId: 'relay-pruner' },
+        )
         .catch(() => {
           // owner 可能已断线；流已经从本地跟踪里移除，不需要重试
         });

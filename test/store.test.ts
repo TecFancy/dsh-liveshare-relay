@@ -92,6 +92,14 @@ describe('ShareStore', () => {
     expect(read?.accessVersion).toBe(2);
   });
 
+  it('重复创建不重置 createdAt（owner 重连不改首次创建时间）', () => {
+    stores.shares.create(share);
+    stores.shares.create({ ...share, createdAt: 9_999, sessionTitle: 'Renamed' });
+    const read = stores.shares.get('share-1');
+    expect(read?.createdAt).toBe(1_000);
+    expect(read?.accessVersion).toBe(2);
+  });
+
   it('stop 只对匹配的 owner 生效', () => {
     stores.owners.upsert({ ...owner, ownerId: 'owner-2', subjectId: 'sub-2' });
     stores.shares.create(share);

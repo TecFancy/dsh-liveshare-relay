@@ -20,6 +20,7 @@ let baseUrl: string;
 let dir: string;
 let ownerCookie: string;
 let viewerCookie: string;
+let aliceViewerCookie: string;
 let credential: string;
 
 const OWNER_PASSWORD = 'owner-password-123';
@@ -57,6 +58,8 @@ beforeAll(async () => {
     // 用高位随机端口，避免和真实服务冲突
     RELAY_PORT: String(20_000 + Math.floor(Math.random() * 20_000)),
     RELAY_HOST: '127.0.0.1',
+    // 流淘汰测试只需要 2 个名额；默认 64 不便在测试里开满
+    RELAY_MAX_STREAMS_PER_VIEWER: '2',
   } as NodeJS.ProcessEnv);
 
   relay = createRelay(config);
@@ -80,6 +83,15 @@ beforeAll(async () => {
     redirect: 'manual',
   });
   viewerCookie = extractCookie(viewerRes, 'relay_viewer_session');
+
+  // alice 也能当 viewer 用：用于「两个访客抢同一个流 id」的隔离测试
+  const aliceViewerRes = await fetch(`${baseUrl}/__liveshare/viewer-login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ user: 'alice', password: OWNER_PASSWORD, returnTo: '/' }),
+    redirect: 'manual',
+  });
+  aliceViewerCookie = extractCookie(aliceViewerRes, 'relay_viewer_session');
 
   // 走完整授权链路拿 credential
   const verifier = randomBytes(32).toString('base64url');
@@ -129,18 +141,29 @@ afterAll(async () => {
  * @param shareId - 分享 id。
  * @param gatewayToken - 注册携带的 gateway token。
  * @param answerAsset - 可选：收到 `asset` 请求时替身 owner 给出的应答（用于页面/资源测试）。
+ * @param answerFrame - 可选：收到任意 `share-rpc` 帧时替身 owner 的应答（用于流测试）。
  */
 async function registerTunnel(
   shareId: string,
   gatewayToken: string,
   answerAsset?: (path: string) => { status: number; body: unknown },
-): Promise<void> {
+  extraParams?: Readonly<Record<string, string | readonly string[]>>,
+  answerFrame?: (frame: { type?: string; id?: number; body?: { op?: string; path?: string; id?: number } }) => {
+    status: number;
+    body: unknown;
+  },
+): Promise<() => void> {
   const url = new URL(`${baseUrl.replace('http', 'ws')}/__tunnel_gateway__`);
   url.searchParams.set('shareId', shareId);
   url.searchParams.set('sessionId', `sess-${shareId}`);
   url.searchParams.set('protocolVersion', '1');
   url.searchParams.set('accessMode', 'open');
-  await new Promise<void>((resolve, reject) => {
+  for (const [key, value] of Object.entries(extraParams ?? {})) {
+    url.searchParams.delete(key);
+    if (Array.isArray(value)) for (const item of value) url.searchParams.append(key, item);
+    else url.searchParams.set(key, value as string);
+  }
+  return await new Promise<() => void>((resolve, reject) => {
     const ws = new WebSocket(url.href, {
       headers: { authorization: `Bearer ${gatewayToken}`, 'x-liveshare-owner-credential': credential },
     });
@@ -150,19 +173,24 @@ async function registerTunnel(
     }, 5_000);
     ws.on('open', () => {
       clearTimeout(timer);
-      // 保持连接打开，不关闭——requests 需要连接在线
-      resolve();
+      // 保持连接打开——requests 需要连接在线；返回一个关闭句柄给「离线」测试用
+      resolve(() => { ws.close(); });
     });
-    if (answerAsset !== undefined) {
+    if (answerAsset !== undefined || answerFrame !== undefined) {
       ws.on('message', (data: unknown) => {
         const frame = JSON.parse(String(data)) as {
           type?: string;
           id?: number;
-          body?: { op?: string; path?: string };
+          body?: { op?: string; path?: string; id?: number };
         };
         if (frame.type !== 'share-rpc' || frame.id === undefined) return;
-        const path = frame.body?.op === 'asset' ? (frame.body.path ?? '') : '';
-        const answer = answerAsset(path);
+        const custom = answerFrame?.(frame);
+        if (custom !== undefined) {
+          ws.send(JSON.stringify({ type: 'share-rpc-res', id: frame.id, status: custom.status, body: custom.body }));
+          return;
+        }
+        if (answerAsset === undefined || frame.body?.op !== 'asset') return;
+        const answer = answerAsset(frame.body.path ?? '');
         ws.send(
           JSON.stringify({ type: 'share-rpc-res', id: frame.id, status: answer.status, body: answer.body }),
         );
@@ -418,6 +446,356 @@ describe('viewer 访问控制', () => {
     });
     // owner session 不是 viewer session，应该跳转到 viewer 登录
     expect(res.status).toBe(302);
+  });
+});
+
+/**
+ * viewer 上下文端点。
+ *
+ * DSH 0.2.2-rc.5 的页面加载后先读 `/__liveshare/context?shareId=…`；只有 404 会被判成
+ * 「链接无效」，401 判成「重新登录」，其余状态码停在「正在连接」。所以这里断言状态码
+ * 和状态码之外的表达方式（`capabilities.sessionModeReason`）都要对。
+ */
+describe('viewer context（GET /__liveshare/context）', () => {
+  const viewerHeaders = (): Record<string, string> => ({ cookie: `relay_viewer_session=${viewerCookie}` });
+
+  it('未登录返回 401 JSON（不是 302）', async () => {
+    const res = await fetch(`${baseUrl}/__liveshare/context?shareId=share-a`, { redirect: 'manual' });
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ error: 'sign-in-expired' });
+  });
+
+  it('不存在的分享返回 404 share-not-found', async () => {
+    const res = await fetch(`${baseUrl}/__liveshare/context?shareId=no-such-share`, {
+      headers: viewerHeaders(),
+    });
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ error: 'share-not-found' });
+  });
+
+  it('在线分享返回 200：online=true、档位、注册带来的分享者事实和读者身份', async () => {
+    const shareId = 'share-context-live';
+    await registerTunnel(shareId, 'gateway-context-live', undefined, {
+      ownerDisplayName: 'Alice',
+      dshVersion: '0.2.2-rc.5',
+    });
+    const res = await fetch(`${baseUrl}/__liveshare/context?shareId=${shareId}`, { headers: viewerHeaders() });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      capabilities?: Record<string, unknown>;
+      ownerDisplayName?: unknown;
+      ownerSubjectId?: unknown;
+      dshVersion?: unknown;
+      viewer?: { subjectId?: unknown; displayName?: unknown };
+    };
+    expect(body.capabilities?.['online']).toBe(true);
+    expect(body.capabilities?.['sessionMode']).toBe('view');
+    expect(body.capabilities?.['sessionModeReason']).toBeUndefined();
+    expect(body.ownerDisplayName).toBe('Alice');
+    expect(body.ownerSubjectId).toBe('alice');
+    expect(body.dshVersion).toBe('0.2.2-rc.5');
+    expect(body.viewer).toEqual({ subjectId: 'bob', displayName: 'Bob' });
+  });
+
+  it('已停止的分享返回 200 + sessionModeReason=share-stopped（客户端只认这个）', async () => {
+    const shareId = 'share-context-stopped';
+    const gatewayToken = 'gateway-context-stopped';
+    await registerTunnel(shareId, gatewayToken);
+    // owner 按真实形状停止分享：DELETE 只带 Bearer
+    const stop = await fetch(`${baseUrl}/__liveshare/share?shareId=${shareId}`, {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${gatewayToken}` },
+    });
+    expect(stop.status).toBe(200);
+    const res = await fetch(`${baseUrl}/__liveshare/context?shareId=${shareId}`, { headers: viewerHeaders() });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { capabilities?: Record<string, unknown> };
+    expect(body.capabilities?.['sessionModeReason']).toBe('share-stopped');
+  });
+
+  it('已过期的分享返回 200 + sessionModeReason=share-expired', async () => {
+    const shareId = 'share-context-expired';
+    await registerTunnel(shareId, 'gateway-context-expired', undefined, {
+      expiresAt: new Date(Date.now() - 60_000).toISOString(),
+    });
+    const res = await fetch(`${baseUrl}/__liveshare/context?shareId=${shareId}`, { headers: viewerHeaders() });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { capabilities?: Record<string, unknown> };
+    expect(body.capabilities?.['sessionModeReason']).toBe('share-expired');
+  });
+
+  it('selected 模式未授权返回 200 + sessionModeReason=viewer-not-authorized', async () => {
+    const shareId = 'share-context-selected';
+    await registerTunnel(shareId, 'gateway-context-selected', undefined, {
+      accessMode: 'selected',
+      allowedSubjectId: ['alice'],
+    });
+    const res = await fetch(`${baseUrl}/__liveshare/context?shareId=${shareId}`, { headers: viewerHeaders() });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { capabilities?: Record<string, unknown> };
+    expect(body.capabilities?.['sessionModeReason']).toBe('viewer-not-authorized');
+  });
+
+  it('非 GET 方法返回 405，并声明 Allow: GET, HEAD', async () => {
+    const res = await fetch(`${baseUrl}/__liveshare/context?shareId=share-a`, {
+      method: 'POST',
+      headers: viewerHeaders(),
+    });
+    expect(res.status).toBe(405);
+    expect(res.headers.get('allow')).toBe('GET, HEAD');
+  });
+
+  it('context 不再落到资源兜底：不存在的资源仍然 404', async () => {
+    const res = await fetch(`${baseUrl}/package.json`, { headers: viewerHeaders() });
+    expect(res.status).toBe(404);
+  });
+
+  it('HEAD 与 GET 等价（页面可能预检）', async () => {
+    const shareId = 'share-context-head';
+    await registerTunnel(shareId, 'gateway-context-head');
+    const get = await fetch(`${baseUrl}/__liveshare/context?shareId=${shareId}`, { headers: viewerHeaders() });
+    const head = await fetch(`${baseUrl}/__liveshare/context?shareId=${shareId}`, {
+      method: 'HEAD',
+      headers: viewerHeaders(),
+    });
+    expect(get.status).toBe(200);
+    expect(head.status).toBe(200);
+    expect(head.headers.get('content-type')).toBe(get.headers.get('content-type'));
+    expect(head.headers.get('cache-control')).toBe('no-store');
+    expect(await head.text()).toBe('');
+  });
+
+  it('缺 shareId 时不吃页面绑定的 cookie（不返回别的分享的上下文）', async () => {
+    const res = await fetch(`${baseUrl}/__liveshare/context`, {
+      headers: {
+        cookie: `relay_viewer_session=${viewerCookie}; relay_viewer_share=share-context-live`,
+      },
+    });
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ error: 'share-not-found' });
+  });
+
+  it('context 只读 relay 自己的事实，不向 owner 发任何帧（回归：无 /__share/context 转发）', async () => {
+    const shareId = 'share-context-no-forward';
+    const forwarded: string[] = [];
+    await registerTunnel(shareId, 'gateway-context-no-forward', (path) => {
+      forwarded.push(path);
+      return { status: 404, body: { error: 'asset-not-found' } };
+    });
+    const res = await fetch(`${baseUrl}/__liveshare/context?shareId=${shareId}`, { headers: viewerHeaders() });
+    expect(res.status).toBe(200);
+    expect(forwarded).toEqual([]);
+  });
+
+  it('已认领但 owner 离线的分享返回 200 online=false（页面显示离线而不是无效链接）', async () => {
+    const shareId = 'share-context-offline';
+    const claim = await fetch(`${baseUrl}/__liveshare/share/claim?shareId=${shareId}`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer offline-token', 'x-liveshare-owner-credential': credential },
+    });
+    expect(claim.status).toBe(200);
+    const res = await fetch(`${baseUrl}/__liveshare/context?shareId=${shareId}`, { headers: viewerHeaders() });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { capabilities?: Record<string, unknown> };
+    expect(body.capabilities?.['online']).toBe(false);
+    expect(body.capabilities?.['sessionModeReason']).toBeUndefined();
+  });
+
+  it('HEAD 的 401 / 404 与 GET 一致', async () => {
+    const anonymous = await fetch(`${baseUrl}/__liveshare/context?shareId=x`, { method: 'HEAD', redirect: 'manual' });
+    expect(anonymous.status).toBe(401);
+    const missing = await fetch(`${baseUrl}/__liveshare/context?shareId=no-such-head`, {
+      method: 'HEAD',
+      headers: viewerHeaders(),
+    });
+    expect(missing.status).toBe(404);
+  });
+
+  it('已停止的分享不会被 owner 重连复活', async () => {
+    const shareId = 'share-context-no-resurrect';
+    const gatewayToken = 'gateway-context-no-resurrect';
+    await registerTunnel(shareId, gatewayToken);
+    const stop = await fetch(`${baseUrl}/__liveshare/share?shareId=${shareId}`, {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${gatewayToken}` },
+    });
+    expect(stop.status).toBe(200);
+    // owner 重连：同一 shareId 再次注册会更新同一条记录
+    await registerTunnel(shareId, gatewayToken);
+    const res = await fetch(`${baseUrl}/__liveshare/context?shareId=${shareId}`, { headers: viewerHeaders() });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { capabilities?: Record<string, unknown> };
+    expect(body.capabilities?.['sessionModeReason']).toBe('share-stopped');
+  });
+});
+
+describe('viewer 流配额（刷新页面不出现空壳）', () => {
+  it('名额满时淘汰最旧的流，并给 owner 发 stream-cancel 回收', async () => {
+    const shareId = 'share-stream-evict';
+    const frames: { op: string | undefined; id: number | undefined }[] = [];
+    await registerTunnel(shareId, 'gateway-stream-evict', undefined, undefined, (frame) => {
+      frames.push({ op: frame.body?.op, id: frame.body?.id });
+      return { status: 200, body: { ok: true } };
+    });
+    const open = (id: number) =>
+      fetch(`${baseUrl}/__share/rpc?shareId=${shareId}`, {
+        method: 'POST',
+        headers: { cookie: `relay_viewer_session=${viewerCookie}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ op: 'stream-open', id, endpoint: 'session/events', payload: {} }),
+      });
+    expect((await open(1)).status).toBe(200);
+    expect((await open(2)).status).toBe(200);
+    // 第 3 条触发淘汰：旧页面留下的 1 号流让位，并通知 owner 回收
+    expect((await open(3)).status).toBe(200);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(frames.filter((frame) => frame.op === 'stream-open').map((frame) => frame.id)).toEqual([1, 2, 3]);
+    expect(frames).toContainEqual({ op: 'stream-cancel', id: 1 });
+  });
+});
+
+describe('viewer 流归属与生命周期', () => {
+  const viewerHeaders = (): Record<string, string> => ({ cookie: `relay_viewer_session=${viewerCookie}` });
+
+  it('两个访客抢同一个流 id：第二个 409，第一个的流不被抢走', async () => {
+    const shareId = 'share-stream-conflict';
+    await registerTunnel(shareId, 'gateway-stream-conflict', undefined, undefined, () => ({
+      status: 200,
+      body: { ok: true },
+    }));
+    const openAs = (cookie: string, id: number) =>
+      fetch(`${baseUrl}/__share/rpc?shareId=${shareId}`, {
+        method: 'POST',
+        headers: { cookie: `relay_viewer_session=${cookie}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ op: 'stream-open', id, endpoint: 'x', payload: {} }),
+      });
+    expect((await openAs(viewerCookie, 5)).status).toBe(200);
+    expect((await openAs(aliceViewerCookie, 5)).status).toBe(409);
+    // bob 的流仍然可轮询：说明归属没有被 alice 的 409 抢走
+    const next = await fetch(`${baseUrl}/__share/rpc?shareId=${shareId}`, {
+      method: 'POST',
+      headers: { cookie: `relay_viewer_session=${viewerCookie}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ op: 'stream-next', id: 5 }),
+    });
+    expect(next.status).toBe(200);
+  });
+
+  it('同一访客重开同一 id 是替换，不是冲突', async () => {
+    const shareId = 'share-stream-replace';
+    await registerTunnel(shareId, 'gateway-stream-replace', undefined, undefined, () => ({
+      status: 200,
+      body: { ok: true },
+    }));
+    const open = () =>
+      fetch(`${baseUrl}/__share/rpc?shareId=${shareId}`, {
+        method: 'POST',
+        headers: { cookie: `relay_viewer_session=${viewerCookie}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ op: 'stream-open', id: 9, endpoint: 'x', payload: {} }),
+      });
+    expect((await open()).status).toBe(200);
+    expect((await open()).status).toBe(200);
+  });
+
+  it('selected 模式：白名单里的读者拿到完整上下文，名单外的只拿到 redacted 原因', async () => {
+    const shareId = 'share-context-selected-admitted';
+    await registerTunnel(shareId, 'gateway-context-selected-admitted', undefined, {
+      accessMode: 'selected',
+      allowedSubjectId: ['relay:default:bob'],
+    });
+    const admitted = await fetch(`${baseUrl}/__liveshare/context?shareId=${shareId}`, { headers: viewerHeaders() });
+    expect(admitted.status).toBe(200);
+    const admittedBody = (await admitted.json()) as { capabilities?: Record<string, unknown>; ownerDisplayName?: unknown };
+    expect(admittedBody.capabilities?.['sessionModeReason']).toBeUndefined();
+    expect(admittedBody.capabilities?.['online']).toBe(true);
+    expect(admittedBody.ownerDisplayName).toBeDefined();
+
+    const denied = await fetch(`${baseUrl}/__liveshare/context?shareId=${shareId}`, {
+      headers: { cookie: `relay_viewer_session=${aliceViewerCookie}` },
+    });
+    expect(denied.status).toBe(200);
+    const deniedBody = (await denied.json()) as {
+      capabilities?: Record<string, unknown>;
+      ownerDisplayName?: unknown;
+      dshVersion?: unknown;
+    };
+    expect(deniedBody.capabilities?.['sessionModeReason']).toBe('viewer-not-authorized');
+    expect(deniedBody.capabilities?.['online']).toBeUndefined();
+    expect(deniedBody.ownerDisplayName).toBeUndefined();
+    expect(deniedBody.dshVersion).toBeUndefined();
+  });
+
+  it('owner 掉线后 context 立刻读到离线（每次读都重算隧道状态）', async () => {
+    const shareId = 'share-context-offline-transition';
+    const closeTunnel = await registerTunnel(shareId, 'gateway-context-offline-transition');
+    const online = await fetch(`${baseUrl}/__liveshare/context?shareId=${shareId}`, { headers: viewerHeaders() });
+    expect(((await online.json()) as { capabilities?: Record<string, unknown> }).capabilities?.['online']).toBe(true);
+    closeTunnel();
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const offline = await fetch(`${baseUrl}/__liveshare/context?shareId=${shareId}`, { headers: viewerHeaders() });
+    expect(offline.status).toBe(200);
+    const body = (await offline.json()) as { capabilities?: Record<string, unknown> };
+    expect(body.capabilities?.['online']).toBe(false);
+  });
+
+  it('owner 重连后 asset 缓存被清掉，页面拿到新 index', async () => {
+    const shareId = 'share-cache-reconnect';
+    const pageAnswer = (html: string) => (path: string) =>
+      path === ''
+        ? {
+            status: 200,
+            body: { contentType: 'text/html; charset=utf-8', base64: Buffer.from(html).toString('base64') },
+          }
+        : { status: 404, body: { error: 'asset-not-found' } };
+    await registerTunnel(shareId, 'gateway-cache-reconnect', pageAnswer('<html><head></head><body>OLD</body></html>'));
+    const first = await fetch(`${baseUrl}/?shareId=${shareId}`, { headers: viewerHeaders() });
+    expect(await first.text()).toContain('OLD');
+    // owner 重连（升级后 index 变了）
+    await registerTunnel(shareId, 'gateway-cache-reconnect', pageAnswer('<html><head></head><body>NEW</body></html>'));
+    const second = await fetch(`${baseUrl}/?shareId=${shareId}`, { headers: viewerHeaders() });
+    expect(await second.text()).toContain('NEW');
+  });
+});
+
+describe('viewer 重新登录入口（/__liveshare/auth/start）', () => {
+  it('跳转到 relay 的 viewer 登录页并保留 returnTo', async () => {
+    const res = await fetch(`${baseUrl}/__liveshare/auth/start?returnTo=%2F%3FshareId%3Dabc`, {
+      redirect: 'manual',
+    });
+    expect(res.status).toBe(302);
+    const location = res.headers.get('location') ?? '';
+    expect(location.startsWith('/__liveshare/viewer-login?returnTo=')).toBe(true);
+    expect(decodeURIComponent(location.split('returnTo=')[1] ?? '')).toBe('/?shareId=abc');
+  });
+
+  it('拒绝协议相对 returnTo（//evil）', async () => {
+    const res = await fetch(`${baseUrl}/__liveshare/auth/start?returnTo=%2F%2Fevil.example`, { redirect: 'manual' });
+    expect(res.status).toBe(302);
+    expect(decodeURIComponent(res.headers.get('location') ?? '')).toContain('returnTo=/');
+  });
+
+  it('拒绝控制字符/空白/反斜杠构造的跨站 returnTo（URL 解析会删掉它们）', async () => {
+    for (const raw of ['%2F%09%2Fevil.example', '%2F%0A%2Fevil.example', '%2F%0D%2Fevil.example', '%2F%5Cevil.example']) {
+      const res = await fetch(`${baseUrl}/__liveshare/auth/start?returnTo=${raw}`, { redirect: 'manual' });
+      expect(res.status).toBe(302);
+      const returnTo = decodeURIComponent((res.headers.get('location') ?? '').split('returnTo=')[1] ?? '');
+      expect(returnTo).toBe('/');
+    }
+  });
+
+  it('已登录的 viewer 打开 viewer-login 时，坏 returnTo 也不会造成跨站跳转', async () => {
+    const res = await fetch(`${baseUrl}/__liveshare/viewer-login?returnTo=%2F%09%2Fevil.example`, {
+      headers: { cookie: `relay_viewer_session=${viewerCookie}` },
+      redirect: 'manual',
+    });
+    expect(res.status).toBe(302);
+    expect(res.headers.get('location')).toBe('/');
+  });
+
+  it('拒绝站外 returnTo，退回首页', async () => {
+    const res = await fetch(`${baseUrl}/__liveshare/auth/start?returnTo=https%3A%2F%2Fevil.example`, {
+      redirect: 'manual',
+    });
+    expect(res.status).toBe(302);
+    expect(decodeURIComponent(res.headers.get('location') ?? '')).toContain('returnTo=/');
   });
 });
 

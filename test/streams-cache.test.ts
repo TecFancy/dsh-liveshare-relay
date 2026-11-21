@@ -13,17 +13,42 @@ describe('StreamTracker', () => {
     expect(tracker.size).toBe(1);
   });
 
-  it('超过每 viewer 上限时拒绝', () => {
+  it('同一访客名额满时淘汰自己最旧的流，而不是拒绝（刷新页面场景）', () => {
     const tracker = new StreamTracker(90_000, 2, 64);
     expect(tracker.open('share-1', 'viewer-1', 1, 1_000)).toBe(true);
-    expect(tracker.open('share-1', 'viewer-1', 2, 1_000)).toBe(true);
-    expect(tracker.open('share-1', 'viewer-1', 3, 1_000)).toBe(false);
+    expect(tracker.open('share-1', 'viewer-1', 2, 2_000)).toBe(true);
+    // 旧页面不再轮询后，relay 收不到它的取消，只能靠淘汰让新页面接上
+    expect(tracker.open('share-1', 'viewer-1', 3, 3_000)).toBe(true);
+    expect(tracker.size).toBe(2);
+    expect(tracker.touch('share-1', 'viewer-1', 1, 4_000)).toBe(false);
+    expect(tracker.touch('share-1', 'viewer-1', 2, 4_000)).toBe(true);
+    expect(tracker.touch('share-1', 'viewer-1', 3, 4_000)).toBe(true);
   });
 
-  it('不同 viewer 各自计数', () => {
+  it('同一 (shareId,id) 重开是替换，不额外占名额', () => {
+    const tracker = new StreamTracker(90_000, 1, 64);
+    expect(tracker.open('share-1', 'viewer-1', 1, 1_000)).toBe(true);
+    expect(tracker.open('share-1', 'viewer-1', 1, 2_000)).toBe(true);
+    expect(tracker.size).toBe(1);
+  });
+
+  it('淘汰只发生在同一访客内，不同 viewer 各自计数', () => {
     const tracker = new StreamTracker(90_000, 1, 64);
     expect(tracker.open('share-1', 'viewer-1', 1, 1_000)).toBe(true);
     expect(tracker.open('share-1', 'viewer-2', 2, 1_000)).toBe(true);
+    // viewer-1 的第二条流只淘汰它自己的第一条，viewer-2 不受影响
+    expect(tracker.open('share-1', 'viewer-1', 3, 2_000)).toBe(true);
+    expect(tracker.touch('share-1', 'viewer-2', 2, 2_000)).toBe(true);
+    expect(tracker.touch('share-1', 'viewer-1', 1, 2_000)).toBe(false);
+  });
+
+  it('页面刷新产生的新 id 不会在 TTL 内被旧流挤掉（回归：No sessions yet 空壳）', () => {
+    const tracker = new StreamTracker(90_000, 8, 64);
+    for (let id = 1; id <= 8; id += 1) tracker.open('share-1', 'v1', id, 1_000);
+    for (let id = 9; id <= 16; id += 1) {
+      expect(tracker.open('share-1', 'v1', id, 2_000)).toBe(true);
+    }
+    expect(tracker.size).toBe(8);
   });
 
   it('超过每 share 上限时拒绝', () => {
@@ -185,23 +210,81 @@ describe('AssetCache 边界（复核发现的问题）', () => {
 });
 
 describe('StreamTracker 配额（复核发现的问题）', () => {
-  it('失败的 open 不占配额', () => {
-    const tracker = new StreamTracker(90_000, 2, 64);
-    // 开满 2 个
+  it('失败的 open 不占配额（按 share 上限拒绝）', () => {
+    const tracker = new StreamTracker(90_000, 8, 2);
     expect(tracker.open('share-1', 'v1', 1, 1_000)).toBe(true);
-    expect(tracker.open('share-1', 'v1', 2, 1_000)).toBe(true);
-    // 第 3 个失败
-    expect(tracker.open('share-1', 'v1', 3, 1_000)).toBe(false);
+    expect(tracker.open('share-1', 'v2', 2, 1_000)).toBe(true);
+    // 每 share 上限是硬拒绝：第 3 条不同访客的流失败
+    expect(tracker.open('share-1', 'v3', 3, 1_000)).toBe(false);
     // 失败的 open 不应留下记录
     expect(tracker.size).toBe(2);
-    expect(tracker.owns('share-1', 'v1', 3)).toBe(false);
+    expect(tracker.owns('share-1', 'v3', 3)).toBe(false);
   });
 
-  it('关闭一个流后可以再开', () => {
+  it('淘汰时把被淘汰的流 id 交给调用方（用于通知 owner 取消）', () => {
+    const tracker = new StreamTracker(90_000, 1, 64);
+    expect(tracker.open('share-1', 'v1', 7, 1_000)).toBe(true);
+    const evicted: number[] = [];
+    expect(tracker.open('share-1', 'v1', 8, 2_000, { onEvict: (id) => evicted.push(id) })).toBe(true);
+    expect(evicted).toEqual([7]);
+    expect(tracker.owns('share-1', 'v1', 7)).toBe(false);
+    expect(tracker.owns('share-1', 'v1', 8)).toBe(true);
+  });
+
+  it('别的访客占着同一个流 id 时拒绝，不改归属（防 id 冲突抢占）', () => {
+    const tracker = new StreamTracker(90_000, 8, 64);
+    const actorA = { providerId: 'relay', tenantId: 'default', subjectId: 'a' };
+    expect(tracker.open('share-1', 'viewer-A', 5, 1_000, { actor: actorA })).toBe(true);
+    expect(tracker.conflict('share-1', 'viewer-B', 5)).toBe(true);
+    expect(tracker.open('share-1', 'viewer-B', 5, 2_000)).toBe(false);
+    expect(tracker.owns('share-1', 'viewer-A', 5)).toBe(true);
+    expect(tracker.owns('share-1', 'viewer-B', 5)).toBe(false);
+    expect(tracker.size).toBe(1);
+  });
+
+  it('share 名额满导致失败时，不淘汰、不改状态', () => {
+    const tracker = new StreamTracker(90_000, 1, 1);
+    expect(tracker.open('share-1', 'viewer-A', 1, 1_000)).toBe(true);
+    // viewer-B 打开失败：share 名额已满，且淘汰别人的流不该发生
+    expect(tracker.open('share-1', 'viewer-B', 2, 2_000)).toBe(false);
+    expect(tracker.size).toBe(1);
+    expect(tracker.owns('share-1', 'viewer-A', 1)).toBe(true);
+  });
+
+  it('touch 过的流不再是最旧的淘汰目标', () => {
+    const tracker = new StreamTracker(90_000, 2, 64);
+    tracker.open('share-1', 'v1', 1, 1_000);
+    tracker.open('share-1', 'v1', 2, 1_100);
+    tracker.touch('share-1', 'v1', 1, 2_000);
+    const evicted: number[] = [];
+    expect(tracker.open('share-1', 'v1', 3, 3_000, { onEvict: (id) => evicted.push(id) })).toBe(true);
+    expect(evicted).toEqual([2]);
+    expect(tracker.owns('share-1', 'v1', 1)).toBe(true);
+  });
+
+  it('过期流先被清理后再判 id 冲突（过期记录不会误报 409）', () => {
+    const tracker = new StreamTracker(10_000, 8, 64);
+    tracker.open('share-1', 'viewer-A', 5, 1_000);
+    tracker.prune(20_000);
+    expect(tracker.conflict('share-1', 'viewer-B', 5)).toBe(false);
+    expect(tracker.open('share-1', 'viewer-B', 5, 20_000)).toBe(true);
+  });
+
+  it('prune 带回原 actor，取消时才能通过 owner 的 sameActor 校验', () => {
+    const tracker = new StreamTracker(10_000, 8, 64);
+    const actorA = { providerId: 'relay', tenantId: 'default', subjectId: 'a' };
+    tracker.open('share-1', 'v1', 1, 1_000, { actor: actorA });
+    const expired = tracker.prune(20_000);
+    expect(expired).toHaveLength(1);
+    expect(expired[0]?.actor).toEqual(actorA);
+  });
+
+  it('显式关闭后名额立刻释放，不需要等到淘汰', () => {
     const tracker = new StreamTracker(90_000, 1, 64);
     expect(tracker.open('share-1', 'v1', 1, 1_000)).toBe(true);
-    expect(tracker.open('share-1', 'v1', 2, 1_000)).toBe(false);
     tracker.close('share-1', 'v1', 1);
     expect(tracker.open('share-1', 'v1', 2, 2_000)).toBe(true);
+    expect(tracker.size).toBe(1);
+    expect(tracker.owns('share-1', 'v1', 1)).toBe(false);
   });
 });

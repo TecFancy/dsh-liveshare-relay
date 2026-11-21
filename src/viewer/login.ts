@@ -62,11 +62,22 @@ function escapeHtml(value: string): string {
 
 /**
  * 只接受站内相对路径，防止开放重定向。
+ *
+ * 不能只查字面 `//` 和反斜杠：URL 解析会先删掉 TAB/CR/LF 等控制字符，`/\t/evil`
+ * 于是变成 `//evil`（协议相对地址，跳到外站）；反斜杠在部分浏览器里也等价于 `/`。
+ * 所以先拒绝控制字符、空白和反斜杠，再放进固定 origin 里解析一次，确认没有跑出站外。
  * @param value - 待校验的路径。
  * @returns 安全的路径。
  */
-function safeReturnTo(value: string): string {
-  if (value === '' || !value.startsWith('/') || value.startsWith('//') || value.includes('\\')) return '/';
+export function safeReturnTo(value: string): string {
+  if (/[\u0000-\u001f\u007f-\u009f\s\\]/u.test(value)) return '/';
+  if (!value.startsWith('/') || value.startsWith('//')) return '/';
+  try {
+    const resolved = new URL(value, 'https://relay.invalid/');
+    if (resolved.origin !== 'https://relay.invalid') return '/';
+  } catch {
+    return '/';
+  }
   return value;
 }
 
