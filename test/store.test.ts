@@ -6,6 +6,7 @@
  */
 
 import { describe, expect, it, beforeEach } from 'vitest';
+import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -353,6 +354,109 @@ describe('ShareStore.claim（并发安全）', () => {
   });
 });
 
+describe('share 分享者展示事实持久化（schema v2）', () => {
+  const owner = {
+    ownerId: 'owner-1',
+    subjectId: 'sub-1',
+    displayName: 'Owner',
+    providerId: 'relay',
+    tenantId: 'default',
+  };
+
+  it('create 持久化 ownerDisplayName / dshVersion，重连更新时不被空值覆盖', () => {
+    stores.owners.upsert(owner);
+    stores.shares.create({
+      shareId: 'share-persist',
+      ownerId: 'owner-1',
+      sessionId: 'session-1',
+      sessionTitle: 'Persist',
+      accessMode: 'open',
+      sessionMode: 'view',
+      allowsFork: false,
+      allowedSubjectIds: [],
+      expiresAt: undefined,
+      stopped: false,
+      createdAt: 1_000,
+      accessVersion: 1,
+      ownerDisplayName: 'Alice',
+      dshVersion: '0.2.2-rc.5',
+    });
+    const first = stores.shares.get('share-persist');
+    expect(first?.ownerDisplayName).toBe('Alice');
+    expect(first?.dshVersion).toBe('0.2.2-rc.5');
+    // owner 重连时注册参数可能缺这两项：COALESCE 保旧值，不能被空串清掉
+    stores.shares.create({
+      shareId: 'share-persist',
+      ownerId: 'owner-1',
+      sessionId: 'session-1',
+      sessionTitle: 'Persist',
+      accessMode: 'open',
+      sessionMode: 'view',
+      allowsFork: false,
+      allowedSubjectIds: [],
+      expiresAt: undefined,
+      stopped: false,
+      createdAt: 1_000,
+      accessVersion: 1,
+    });
+    const second = stores.shares.get('share-persist');
+    expect(second?.ownerDisplayName).toBe('Alice');
+    expect(second?.dshVersion).toBe('0.2.2-rc.5');
+  });
+
+  it('v1 数据库升级：补出两列并保留既有分享', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'relay-v1-'));
+    const path = join(dir, 'legacy.db');
+    try {
+      // 手写 v1 的 owners + shares，模拟上一次发布留下的数据库
+      const legacy = new DatabaseSync(path);
+      legacy.exec(`
+        CREATE TABLE owners (
+          owner_id TEXT PRIMARY KEY,
+          subject_id TEXT NOT NULL,
+          display_name TEXT NOT NULL,
+          provider_id TEXT NOT NULL,
+          tenant_id TEXT NOT NULL
+        );
+        CREATE TABLE shares (
+          share_id TEXT PRIMARY KEY,
+          owner_id TEXT NOT NULL REFERENCES owners(owner_id) ON DELETE CASCADE,
+          session_id TEXT NOT NULL,
+          session_title TEXT NOT NULL,
+          access_mode TEXT NOT NULL CHECK (access_mode IN ('open', 'selected')),
+          session_mode TEXT NOT NULL CHECK (session_mode IN ('view', 'write')),
+          allows_fork INTEGER NOT NULL DEFAULT 0,
+          allowed_subject_ids TEXT NOT NULL DEFAULT '[]',
+          expires_at INTEGER,
+          stopped INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL,
+          access_version INTEGER NOT NULL DEFAULT 1
+        );
+        INSERT INTO owners VALUES ('owner-1', 'sub-1', 'Owner', 'relay', 'default');
+        INSERT INTO shares VALUES ('legacy-share', 'owner-1', 'session-1', 'Legacy',
+          'open', 'view', 0, '[]', NULL, 0, 1000, 1);
+        PRAGMA user_version = 1;
+      `);
+      legacy.close();
+
+      const migrated = openStores(path);
+      const row = migrated.db.prepare('PRAGMA user_version').get() as { user_version: number };
+      expect(row.user_version).toBe(2);
+      const read = migrated.shares.get('legacy-share');
+      expect(read?.sessionTitle).toBe('Legacy');
+      expect(read?.ownerDisplayName).toBeUndefined();
+      // 升级后的表可以写新字段
+      migrated.shares.create({ ...read!, ownerDisplayName: 'Alice', dshVersion: '0.2.2-rc.5' });
+      const updated = migrated.shares.get('legacy-share');
+      expect(updated?.ownerDisplayName).toBe('Alice');
+      expect(updated?.dshVersion).toBe('0.2.2-rc.5');
+      migrated.db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('migration 幂等性', () => {
   it('重复打开同一数据库不报错', () => {
     const dir = mkdtempSync(join(tmpdir(), 'relay-mig-'));
@@ -363,7 +467,8 @@ describe('migration 幂等性', () => {
       // 第二次打开应该成功（migration 幂等）
       const second = openStores(path);
       const row = second.db.prepare('PRAGMA user_version').get() as { user_version: number };
-      expect(row.user_version).toBe(1);
+      // 当前 schema 版本（v2：shares 增加分享者展示事实）
+      expect(row.user_version).toBe(2);
       second.db.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });

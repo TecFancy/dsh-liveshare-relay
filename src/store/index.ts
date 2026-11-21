@@ -11,7 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 
 /** 当前 schema 版本。每次改表结构都要 +1 并加一段 migration。 */
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 /** 一个 owner 的持久化记录。 */
 export interface OwnerRecord {
@@ -45,6 +45,10 @@ export interface ShareRecord {
   readonly createdAt: number;
   /** ACL 版本，每次变更 +1，用于 owner 侧判断快照是否过期。 */
   readonly accessVersion: number;
+  /** owner 注册时声明的展示名；持久化下来，owner 离线时页面仍能显示分享者名字。 */
+  readonly ownerDisplayName?: string | undefined;
+  /** owner 注册时声明的 DSH 版本；持久化原因同上，离线时仍可显示。 */
+  readonly dshVersion?: string | undefined;
 }
 
 /** 一个 Web session 的持久化记录（只存哈希）。 */
@@ -170,6 +174,19 @@ function applyMigrations(db: DatabaseSync, current: number): void {
       CREATE INDEX IF NOT EXISTS idx_audit_share ON audit_events(share_id, at);
     `);
   }
+  if (current < 2) {
+    // v2：把分享者的展示事实固化到分享记录里。owner 掉线后 context 仍要能报出
+    // 分享者名字和 DSH 版本，不能只依赖注册时的内存连接。
+    db.exec(`
+      ALTER TABLE shares ADD COLUMN owner_display_name TEXT NOT NULL DEFAULT '';
+      ALTER TABLE shares ADD COLUMN dsh_version TEXT;
+    `);
+  }
+}
+
+/** 空字符串按「没有该值」存 NULL，避免用空串覆盖已持久化的展示事实。 */
+function emptyToNull(value: string | undefined): string | null {
+  return value === undefined || value === '' ? null : value;
 }
 
 /** 把数据库行转成 `ShareRecord`。 */
@@ -187,6 +204,12 @@ function toShareRecord(row: Record<string, unknown>): ShareRecord {
     stopped: Number(row['stopped']) === 1,
     createdAt: Number(row['created_at']),
     accessVersion: Number(row['access_version']),
+    ownerDisplayName: typeof row['owner_display_name'] === 'string' && row['owner_display_name'] !== ''
+      ? row['owner_display_name']
+      : undefined,
+    dshVersion: typeof row['dsh_version'] === 'string' && row['dsh_version'] !== ''
+      ? row['dsh_version']
+      : undefined,
   };
 }
 
@@ -214,8 +237,9 @@ export class ShareStore {
     this.db
       .prepare(
         `INSERT INTO shares (share_id, owner_id, session_id, session_title, access_mode, session_mode,
-           allows_fork, allowed_subject_ids, expires_at, stopped, created_at, access_version)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           allows_fork, allowed_subject_ids, expires_at, stopped, created_at, access_version,
+           owner_display_name, dsh_version)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         record.shareId,
@@ -230,6 +254,8 @@ export class ShareStore {
         record.stopped ? 1 : 0,
         record.createdAt,
         record.accessVersion,
+        emptyToNull(record.ownerDisplayName) ?? '',
+        emptyToNull(record.dshVersion),
       );
   }
 
@@ -239,6 +265,7 @@ export class ShareStore {
       .prepare(
         `UPDATE shares SET session_id = ?, session_title = ?, access_mode = ?, session_mode = ?,
            allows_fork = ?, allowed_subject_ids = ?, expires_at = ?, stopped = ?,
+           owner_display_name = COALESCE(?, owner_display_name), dsh_version = COALESCE(?, dsh_version),
            access_version = access_version + 1
          WHERE share_id = ? AND owner_id = ?`,
       )
@@ -251,6 +278,8 @@ export class ShareStore {
         JSON.stringify(record.allowedSubjectIds),
         record.expiresAt ?? null,
         record.stopped ? 1 : 0,
+        emptyToNull(record.ownerDisplayName),
+        emptyToNull(record.dshVersion),
         record.shareId,
         record.ownerId,
       );

@@ -66,6 +66,16 @@ Generate a password hash:
 node -e "import('./lib/auth/users.js').then(m => m.hashPassword(process.argv[1]).then(console.log))" 'your-password'
 ```
 
+## Viewer directory
+
+`GET /` without a `shareId` serves a small directory of the signed-in account's own active
+shares. DSH's viewer chrome links here from its brand and from the "back to the share list"
+action, so the relay answers it instead of a dead end. Only shares owned by the requesting account are listed; stopped and expired shares,
+and DSH's probe shares (whose title is the session id), are filtered out.
+
+Owner registrations persist the owner display name and DSH version on the share row (schema v2),
+so a viewer page still shows who shared it while the owner is offline.
+
 ## Development
 
 ```sh

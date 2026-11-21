@@ -3,6 +3,7 @@
  */
 
 import { createServer, type Server } from 'node:http';
+import { readFileSync } from 'node:fs';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { loadConfig, ConfigError, type RelayConfig } from './config/index.js';
 import { openStores, hashToken, type Stores } from './store/index.js';
@@ -22,8 +23,29 @@ import { StreamTracker } from './viewer/streams.js';
 import { AssetCache } from './viewer/cache.js';
 import { checkAccess, statusForReason } from './viewer/access.js';
 import { handleViewerContext, type ViewerPrincipal } from './viewer/context.js';
+import { handleShareDirectory, redirectToViewerLogin } from './viewer/directory.js';
 import { handleViewerLoginPage, handleViewerLoginSubmit, safeReturnTo, type ViewerLoginDeps } from './viewer/login.js';
 import { COOKIE_NAMES, buildSetCookie, readCookie } from './auth/session.js';
+
+/**
+ * relay 构建标识（`/health` 的 `release_id`）。
+ *
+ * DSH viewer 页面读它显示 relay 版本；优先环境变量，其次读 script 旁边的 package.json
+ * （源码树和部署目录都成立），读不到就退回 0.0.0——它只用于展示，不影响运行。
+ */
+const RELEASE_ID: string = (() => {
+  const override = process.env['RELAY_RELEASE_ID'];
+  if (override !== undefined && override !== '') return override;
+  try {
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
+      version?: unknown;
+    };
+    if (typeof pkg.version === 'string' && pkg.version !== '') return pkg.version;
+  } catch {
+    // package.json 不在预期位置也照常启动
+  }
+  return '0.0.0';
+})();
 
 /** 运行中的 Relay 实例。 */
 export interface Relay {
@@ -211,6 +233,8 @@ export function createRelay(config: RelayConfig): Relay {
           stopped: currentShare?.stopped ?? false,
           createdAt: currentShare?.createdAt ?? now(),
           accessVersion: 1,
+          ownerDisplayName: registration.ownerDisplayName,
+          dshVersion: registration.dshVersion,
         });
       }
       // owner 重连意味着它可能刚升级过：index 文档和 bundle 哈希都会变，
@@ -236,7 +260,9 @@ export function createRelay(config: RelayConfig): Relay {
 
     // 健康检查：不需要认证
     if (path === '/__liveshare/health' || path === '/health') {
-      sendJson(res, 200, { ok: true, version: '0.1.0', protocolVersion: 1 });
+      // release_id 是 DSH viewer 页面读取的构建标识（reader 会显示 relay 版本）；
+      // 读 package.json 的 version，部署目录和源码树里都成立。
+      sendJson(res, 200, { ok: true, version: RELEASE_ID, protocolVersion: 1, release_id: RELEASE_ID });
       return;
     }
 
@@ -317,6 +343,23 @@ export function createRelay(config: RelayConfig): Relay {
     url: URL,
   ): Promise<boolean> {
     const path = url.pathname;
+
+    // 分享目录：`/` 且不带 shareId 时展示当前账号自己的分享。
+    // DSH viewer 的「回到分享列表」和品牌链接都指向它；不能落到页面绑定 cookie 的
+    // 分支，否则会绕回同一个分享。必须在 cookie 兜底之前处理。
+    if ((path === '/' || path === '/index.html') && (url.searchParams.get('shareId') ?? '') === '') {
+      const principal = viewerPrincipalOf(req);
+      if (principal === undefined) {
+        redirectToViewerLogin(res);
+        return true;
+      }
+      handleShareDirectory(req, res, { ownerId: principal.userId, displayName: principal.displayName }, {
+        sharesOf: (ownerId) => stores.shares.listByOwner(ownerId),
+        onlineOf: (id) => tunnel.registrationOf(id) !== undefined,
+        now,
+      });
+      return true;
+    }
 
     // viewer 上下文：页面状态（mode、原因、分享者/读者身份）的唯一来源。
     // 必须排在页面/资源兜底之前，否则会被当成一个不存在的前端资源答 404，
@@ -429,7 +472,9 @@ export function createRelay(config: RelayConfig): Relay {
    * 身份由 relay 构造，绝不来自请求体——这是防身份冒用的关键；展示名只给页面用，
    * 不参与任何授权判断。
    */
-  function viewerPrincipalOf(req: import('node:http').IncomingMessage): ViewerPrincipal | undefined {
+  function viewerPrincipalOf(
+    req: import('node:http').IncomingMessage,
+  ): (ViewerPrincipal & { readonly userId: string }) | undefined {
     const token = readCookie(req.headers.cookie, COOKIE_NAMES.viewer);
     if (token === '') return undefined;
     const record = sessions.verify(token, 'viewer', now());
@@ -439,6 +484,7 @@ export function createRelay(config: RelayConfig): Relay {
     return {
       actor: { providerId: 'relay', tenantId: 'default', subjectId: user.subjectId },
       displayName: user.displayName,
+      userId: user.userId,
     };
   }
 

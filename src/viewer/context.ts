@@ -163,7 +163,12 @@ export function handleViewerContext(
   const access = checkAccess(share, principal.actor, deps.now());
   const owner = deps.ownerOf(share.ownerId);
   const registration = deps.registrationOf(shareId);
+  // 名字/版本优先取当前注册（实时、最准），其次取持久化的注册事实（owner 离线时
+  // 仍能显示分享者），最后退回 relay 自己的 owner 记录。
   const registeredName = registration?.ownerDisplayName ?? '';
+  const persistedName = share.ownerDisplayName ?? '';
+  const ownerDisplayName =
+    registeredName !== '' ? registeredName : persistedName !== '' ? persistedName : (owner?.displayName ?? '');
   sendJson(
     res,
     200,
@@ -172,10 +177,9 @@ export function handleViewerContext(
       access,
       // 每次读都重算隧道状态：owner 掉线后页面必须马上显示离线
       online: deps.onlineOf(shareId),
-      // 注册值来自 owner 的凭据展示名；离线时退回 relay 自己的 owner 记录
-      ownerDisplayName: registeredName === '' ? (owner?.displayName ?? '') : registeredName,
+      ownerDisplayName,
       ownerSubjectId: owner?.subjectId ?? '',
-      dshVersion: registration?.dshVersion,
+      dshVersion: registration?.dshVersion ?? share.dshVersion,
       viewer: principal,
     }),
   );

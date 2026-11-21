@@ -755,6 +755,81 @@ describe('viewer 流归属与生命周期', () => {
   });
 });
 
+describe('分享目录与 health', () => {
+  it('health 带上客户端要读的 release_id', async () => {
+    const res = await fetch(`${baseUrl}/health`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { ok?: unknown; protocolVersion?: unknown; release_id?: unknown };
+    expect(body.ok).toBe(true);
+    expect(body.protocolVersion).toBe(1);
+    expect(typeof body.release_id).toBe('string');
+    expect((body.release_id as string).length).toBeGreaterThan(0);
+  });
+
+  it('未登录访问 / 跳登录页并回到目录', async () => {
+    const res = await fetch(`${baseUrl}/`, { redirect: 'manual' });
+    expect(res.status).toBe(302);
+    const location = res.headers.get('location') ?? '';
+    expect(location).toContain('/__liveshare/viewer-login');
+    expect(decodeURIComponent(location.split('returnTo=')[1] ?? '')).toBe('/');
+  });
+
+  it('没有分享的账号看到空目录提示', async () => {
+    const res = await fetch(`${baseUrl}/`, { headers: { cookie: `relay_viewer_session=${viewerCookie}` } });
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain('还没有可用的分享');
+  });
+
+  it('目录只列当前账号自己的可用分享，停止后消失', async () => {
+    const shareId = 'share-directory-owned';
+    const gatewayToken = 'gateway-directory-owned';
+    await registerTunnel(shareId, gatewayToken, undefined, { sessionTitle: '目录测试分享', ownerDisplayName: 'Alice' });
+    const listed = await fetch(`${baseUrl}/`, { headers: { cookie: `relay_viewer_session=${aliceViewerCookie}` } });
+    expect(listed.status).toBe(200);
+    const html = await listed.text();
+    expect(html).toContain('目录测试分享');
+    expect(html).toContain(`/?shareId=${shareId}`);
+    // 另一个账号看不到 it
+    const bob = await fetch(`${baseUrl}/`, { headers: { cookie: `relay_viewer_session=${viewerCookie}` } });
+    expect(await bob.text()).not.toContain(shareId);
+    // 停止后从目录消失
+    const stop = await fetch(`${baseUrl}/__liveshare/share?shareId=${shareId}`, {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${gatewayToken}` },
+    });
+    expect(stop.status).toBe(200);
+    const afterStop = await fetch(`${baseUrl}/`, { headers: { cookie: `relay_viewer_session=${aliceViewerCookie}` } });
+    expect(await afterStop.text()).not.toContain(shareId);
+  });
+
+  it('目录过滤探测分享（sessionTitle 等于 sessionId 的 test-* 记录）', async () => {
+    const probeId = 'test-directory-probe';
+    await registerTunnel(probeId, 'gateway-directory-probe', undefined, {
+      sessionTitle: `sess-${probeId}`,
+      ownerDisplayName: 'Alice',
+    });
+    const res = await fetch(`${baseUrl}/`, { headers: { cookie: `relay_viewer_session=${aliceViewerCookie}` } });
+    const html = await res.text();
+    expect(html).not.toContain(probeId);
+  });
+
+  it('owner 离线后 context 仍能报出持久化的分享者名字与 DSH 版本', async () => {
+    const shareId = 'share-context-persisted';
+    const closeTunnel = await registerTunnel(shareId, 'gateway-context-persisted', undefined, {
+      ownerDisplayName: 'Persistent Name',
+      dshVersion: '9.9.9',
+    });
+    closeTunnel();
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const res = await fetch(`${baseUrl}/__liveshare/context?shareId=${shareId}`, { headers: { cookie: `relay_viewer_session=${viewerCookie}` } });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { capabilities?: Record<string, unknown>; ownerDisplayName?: unknown; dshVersion?: unknown };
+    expect(body.capabilities?.['online']).toBe(false);
+    expect(body.ownerDisplayName).toBe('Persistent Name');
+    expect(body.dshVersion).toBe('9.9.9');
+  });
+});
+
 describe('viewer 重新登录入口（/__liveshare/auth/start）', () => {
   it('跳转到 relay 的 viewer 登录页并保留 returnTo', async () => {
     const res = await fetch(`${baseUrl}/__liveshare/auth/start?returnTo=%2F%3FshareId%3Dabc`, {
