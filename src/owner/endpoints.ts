@@ -266,7 +266,7 @@ function handleAuthorizePage(
   const instance = url.searchParams.get('instance') ?? '';
   const origin = url.searchParams.get('origin') ?? '';
   if (state === '' || challenge === '' || instance === '' || origin === '') {
-    sendHtml(res, 400, renderError('Bad authorization request', 'The Harness host sent an incomplete request.'));
+    sendHtml(res, 400, renderMessage('Bad authorization request', 'The Harness host sent an incomplete request.'));
     return;
   }
   // 未登录时先跳登录页，登录后回到这个授权页。
@@ -276,7 +276,12 @@ function handleAuthorizePage(
     sendRedirect(res, 302, `/__liveshare/owner-login?returnTo=${encodeURIComponent(returnTo)}`);
     return;
   }
-  sendHtml(res, 200, renderAuthorizePage({ state, challenge, instance, origin, csrf: csrfToken ?? '' }));
+  const poll = url.searchParams.get('mode') === 'poll';
+  if (poll && !deps.authService.beginPoll({ state, challenge, instance, origin, ownerId: sessionOwnerId }, deps.now())) {
+    sendHtml(res, 409, renderMessage('Authorization unavailable', 'Start a new sign-in from Harness.'));
+    return;
+  }
+  sendHtml(res, 200, renderAuthorizePage({ state, challenge, instance, origin, poll, csrf: csrfToken ?? '' }));
 }
 
 /**
@@ -293,20 +298,20 @@ async function handleAuthorizeSubmit(
   csrfToken: string | undefined,
 ): Promise<void> {
   if (sessionOwnerId === undefined) {
-    sendHtml(res, 401, renderError('Sign in required', 'Sign in as an owner before authorizing a Harness host.'));
+    sendHtml(res, 401, renderMessage('Sign in required', 'Sign in as an owner before authorizing a Harness host.'));
     return;
   }
   let form: Record<string, string>;
   try {
     form = await readForm(req, deps.maxBodyBytes);
   } catch {
-    sendHtml(res, 400, renderError('Bad request', 'The form could not be read.'));
+    sendHtml(res, 400, renderMessage('Bad request', 'The form could not be read.'));
     return;
   }
   // CSRF 校验：表单必须带上 session 的 CSRF token
   const presentedCsrf = form['csrf'] ?? '';
   if (csrfToken === undefined || presentedCsrf === '' || !safeEqual(csrfToken, presentedCsrf)) {
-    sendHtml(res, 403, renderError('Forbidden', 'The form token did not match this session.'));
+    sendHtml(res, 403, renderMessage('Forbidden', 'The form token did not match this session.'));
     return;
   }
   const state = form['state'] ?? '';
@@ -314,7 +319,17 @@ async function handleAuthorizeSubmit(
   const instance = form['instance'] ?? '';
   const origin = form['origin'] ?? '';
   if (state === '' || challenge === '' || instance === '' || origin === '') {
-    sendHtml(res, 400, renderError('Bad request', 'The form was incomplete.'));
+    sendHtml(res, 400, renderMessage('Bad request', 'The form was incomplete.'));
+    return;
+  }
+
+  if (form['mode'] === 'poll') {
+    const approved = deps.authService.approvePoll({ state, challenge, instance, origin, ownerId: sessionOwnerId }, deps.now());
+    if (!approved) {
+      sendHtml(res, 409, renderMessage('Invalid or expired request', 'Start a new sign-in from Harness.'));
+      return;
+    }
+    sendHtml(res, 200, renderMessage('Authorized', 'Return to Harness to finish signing in. You can close this tab.'));
     return;
   }
 
@@ -322,8 +337,8 @@ async function handleAuthorizeSubmit(
   sendHtml(res, 200, renderAuthorizeComplete({ state, code: issued.code, origin }));
 }
 
-/** 渲染错误页。 */
-function renderError(title: string, message: string): string {
+/** 渲染消息页。 */
+function renderMessage(title: string, message: string): string {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title>
 <style>body{font-family:system-ui,sans-serif;max-width:32rem;margin:8vh auto;padding:0 1.25rem;color:#222}
 h1{font-size:1.4rem}code{background:#f2f2f2;padding:.1rem .3rem;border-radius:.2rem}</style></head>
@@ -336,6 +351,7 @@ function renderAuthorizePage(input: {
   challenge: string;
   instance: string;
   origin: string;
+  poll: boolean;
   csrf: string;
 }): string {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Authorize DeepSeek Harness</title>
@@ -351,6 +367,7 @@ button{margin-top:1.5rem;padding:.6rem 1.4rem;font-size:1rem;cursor:pointer}</st
   <dt>Origin</dt><dd>${escapeHtml(input.origin)}</dd>
 </dl>
 <form method="post" action="/__liveshare/owner-authorize">
+  ${input.poll ? '<input type="hidden" name="mode" value="poll">' : ''}
   <input type="hidden" name="state" value="${escapeHtml(input.state)}">
   <input type="hidden" name="code_challenge" value="${escapeHtml(input.challenge)}">
   <input type="hidden" name="instance" value="${escapeHtml(input.instance)}">
@@ -409,6 +426,28 @@ function escapeHtml(value: string): string {
     .replace(/'/gu, '&#39;');
 }
 
+async function handleLoginPoll(req: IncomingMessage, res: ServerResponse, deps: OwnerEndpointDeps): Promise<void> {
+  let body: unknown;
+  try {
+    body = await readJson(req, deps.maxBodyBytes);
+  } catch (error) {
+    sendJson(res, error instanceof BodyTooLargeError ? 413 : 400, { error: 'invalid-request' });
+    return;
+  }
+  if (!body || typeof body !== 'object' ||
+      !('state' in body) || typeof body.state !== 'string' || !body.state ||
+      !('instanceKey' in body) || typeof body.instanceKey !== 'string' || !body.instanceKey) {
+    sendJson(res, 400, { error: 'invalid-request' });
+    return;
+  }
+  const result = deps.authService.poll(body.state, body.instanceKey, deps.now());
+  if (!result) {
+    sendJson(res, 503, { error: 'retry-later' });
+    return;
+  }
+  sendJson(res, 200, result);
+}
+
 /**
  * 路由 owner 端点。
  * @param req - 请求。
@@ -428,6 +467,12 @@ export async function routeOwnerEndpoint(
 ): Promise<Handled> {
   const path = url.pathname;
   const method = req.method ?? 'GET';
+
+  if (path === '/__liveshare/owner-login-poll') {
+    if (method === 'POST') await handleLoginPoll(req, res, deps);
+    else sendText(res, 405, 'method not allowed');
+    return true;
+  }
 
   if (path === '/__liveshare/owner-credential') {
     if (method === 'GET') {

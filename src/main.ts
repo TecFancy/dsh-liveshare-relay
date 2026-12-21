@@ -57,6 +57,7 @@ export interface Relay {
   readonly sessions: SessionService;
   /** 登录限速器；暴露出来是为了让下面的定时清理能 prune 掉过期桶。 */
   readonly limiter: RateLimiter;
+  readonly authService: OwnerAuthService;
   readonly tunnel: TunnelManager;
   readonly streams: StreamTracker;
   readonly server: Server;
@@ -507,6 +508,7 @@ export function createRelay(config: RelayConfig): Relay {
     users,
     sessions,
     limiter: loginLimiter,
+    authService,
     tunnel,
     streams,
     server,
@@ -594,7 +596,7 @@ export async function main(): Promise<void> {
     const now = Date.now();
     relay.sessions.prune(now);
     relay.limiter.prune(now);
-    relay.stores.authCodes.prune(now);
+    relay.authService.prune(now);
     relay.stores.sessions.prune(now);
     relay.stores.audit.prune(now - 90 * 24 * 3600_000);
     // 空闲超时的流：通过 RPC 通知 owner 取消，而不是 tunnel.cancel。

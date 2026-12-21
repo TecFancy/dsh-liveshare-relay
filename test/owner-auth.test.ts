@@ -283,3 +283,42 @@ describe('instanceKey 校验（复核发现的问题）', () => {
     expect(service.redeem(code, verifier, '', 2_000).ok).toBe(false);
   });
 });
+
+describe('owner login polling', () => {
+  const request = {
+    state: 'first', ownerId: owner.ownerId, instance: 'host',
+    challenge: pkceChallenge('verifier'), origin: 'https://host.example',
+  };
+
+  it('keeps parallel attempts separate and rejects changes to active bindings', () => {
+    const other = { ...request, state: 'second' };
+    service.beginPoll(request, 0);
+    service.beginPoll(other, 0);
+    for (const change of [{ ownerId: 'other' }, { origin: 'other' }, { instance: 'other' }, { challenge: 'other' }]) {
+      expect(service.beginPoll({ ...request, ...change }, 1)).toBe(false);
+      expect(service.approvePoll({ ...request, ...change }, 1)).toBe(false);
+    }
+    service.approvePoll(request, 2);
+    expect(service.poll(other.state, other.instance, 3)).toEqual({ status: 'pending' });
+    const issued = service.poll(request.state, request.instance, 3);
+    if (issued?.status !== 'issued') throw new Error('Expected an issued code');
+    expect(service.redeem(issued.code, 'wrong', request.instance, 4).ok).toBe(false);
+    expect(service.poll(request.state, request.instance, 5)).toEqual({ status: 'expired' });
+  });
+
+  it('expires pending forms and issued codes on their respective deadlines', () => {
+    service.beginPoll(request, 0);
+    expect(service.approvePoll(request, 300_000)).toBe(false);
+    service.beginPoll(request, 300_001);
+    service.approvePoll(request, 300_002);
+    expect(service.poll(request.state, request.instance, 360_001)?.status).toBe('issued');
+    expect(service.poll(request.state, request.instance, 360_002)?.status).toBe('expired');
+  });
+
+  it('allows retries after a burst without invalidating the attempt', () => {
+    service.beginPoll(request, 0);
+    for (let i = 0; i < 10; i++) expect(service.poll(request.state, request.instance, i)?.status).toBe('pending');
+    expect(service.poll(request.state, request.instance, 10)).toBeUndefined();
+    expect(service.poll(request.state, request.instance, 1000)?.status).toBe('pending');
+  });
+});

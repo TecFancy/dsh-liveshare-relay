@@ -153,6 +153,20 @@ The relay serves the viewer page by fetching the owner's index document over the
 injecting the protocol carrier script; all subsequent page assets and API calls are forwarded
 opaquely. Share state (ACL, stopped, expiry) lives in the relay's SQLite database.
 
+### Owner login polling
+
+DSH 0.3.0-rc.4 requests `mode=poll` on `/__liveshare/owner-authorize`. After owner
+sign-in the relay holds the request for five minutes. Confirm only requests you started
+yourself. The host posts `{state, instanceKey}` to `/__liveshare/owner-login-poll`
+and receives `expired` (including before sign-in), `pending`, or `issued` with a code.
+The host exchanges the code at `/__liveshare/owner-credential` using PKCE. Older
+clients without `mode=poll` still receive the code through the browser opener.
+
+Route browser and host requests to the same relay process. Up to 1024 attempts live
+in memory. Restarting the process requires a new sign-in for unfinished attempts.
+Issued codes use the configured authorization code lifetime. Avoid logging authorization
+query strings and poll responses.
+
 ## Deployment
 
 See [deploy/README.md](deploy/README.md) for a systemd + Caddy walkthrough, and

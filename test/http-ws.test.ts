@@ -1099,3 +1099,55 @@ describe('viewer 页面资源（浏览器真实形状）', () => {
     expect(res.status).toBe(404);
   });
 });
+
+describe('owner login polling', () => {
+  it('delivers the code only to the polling host and exchanges it once', async () => {
+    const root = baseUrl + '/__liveshare/owner-';
+    const verifier = randomBytes(32).toString('base64url');
+    const challenge = (await import('node:crypto')).createHash('sha256').update(verifier).digest('base64url');
+    const state = randomBytes(16).toString('base64url');
+    const instance = 'poll-host';
+    const params = new URLSearchParams({ mode: 'poll', state, instance, code_challenge: challenge, origin: 'http://localhost:3080' });
+    const headers = { cookie: 'relay_owner_session=' + ownerCookie };
+    const post = (path: string, data: object) => fetch(root + path, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(data),
+    });
+    const poll = async (instanceKey = instance) => {
+      const res = await post('login-poll', { state, instanceKey });
+      expect(res.status).toBe(200);
+      expect(res.headers.get('cache-control')).toBe('no-store');
+      return await res.json() as { status: string; code?: string };
+    };
+
+    expect(await poll()).toEqual({ status: 'expired' });
+    const url = root + 'authorize?' + params.toString();
+    const redirect = await fetch(url, { redirect: 'manual' });
+    expect(decodeURIComponent(redirect.headers.get('location') ?? '')).toContain('mode=poll');
+    const html = await (await fetch(url, { headers })).text();
+    const fields = Object.fromEntries([...html.matchAll(/name="([^"]+)" value="([^"]*)"/gu)].map(m => [m[1], m[2]]));
+    expect(fields.mode).toBe('poll');
+    expect(await poll()).toEqual({ status: 'pending' });
+    const approve = (changes = {}) => fetch(root + 'authorize', {
+      method: 'POST', headers, body: new URLSearchParams({ ...fields, ...changes }),
+    });
+    expect((await approve({ csrf: 'invalid' })).status).toBe(403);
+    expect((await approve({ code_challenge: 'changed' })).status).toBe(409);
+    const confirmed = await approve();
+    expect(confirmed.status).toBe(200);
+    const page = await confirmed.text();
+    expect(page).not.toContain('postMessage');
+    expect(await poll('different')).toEqual({ status: 'expired' });
+    const issued = await poll();
+    expect(issued).toEqual({ status: 'issued', code: expect.any(String) });
+    expect(page).not.toContain(issued.code);
+    expect((await approve()).status).toBe(200);
+    expect(await poll()).toEqual(issued);
+    const redeem = () => post('credential', { code: issued.code, code_verifier: verifier, instanceKey: instance });
+    const answers = await Promise.all([redeem(), redeem()]);
+    expect(answers.map(r => r.status).sort()).toEqual([200, 400]);
+    expect(await answers.find(r => r.ok)?.json()).toMatchObject({ credential: expect.any(String) });
+    expect(await answers.find(r => !r.ok)?.json()).toEqual({ error: 'code-replayed' });
+    expect(await poll()).toEqual({ status: 'expired' });
+    expect((await approve()).status).toBe(409);
+  });
+});

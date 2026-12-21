@@ -18,7 +18,7 @@ import { issueCredential, type CredentialPayload } from '../auth/credential.js';
 
 /** 授权码签发结果。 */
 export interface IssuedAuthCode {
-  /** 明文授权码，只返回一次。 */
+  /** 明文授权码，仅在内存中短暂保留。 */
   readonly code: string;
   /** 过期时间（毫秒时间戳）。 */
   readonly expiresAt: number;
@@ -38,8 +38,77 @@ export function pkceChallenge(verifier: string): string {
   return toBase64Url(createHash('sha256').update(verifier, 'utf8').digest());
 }
 
+interface PollRequest {
+  state: string;
+  instance: string;
+  challenge: string;
+  origin: string;
+  ownerId: string;
+}
+
+interface PollAttempt {
+  request: PollRequest;
+  expiresAt: number;
+  issued?: IssuedAuthCode;
+  windowStart: number;
+  polls: number;
+}
+
+function matches(a: PollRequest, b: PollRequest): boolean {
+  return a.instance === b.instance && a.challenge === b.challenge &&
+    a.origin === b.origin && a.ownerId === b.ownerId;
+}
+
 /** owner 授权服务。 */
 export class OwnerAuthService {
+  // Keep plaintext out of SQLite. Only an authenticated authorization page allocates a slot.
+  private readonly attempts = new Map<string, PollAttempt>();
+
+  beginPoll(request: PollRequest, now: number): boolean {
+    const current = this.attempts.get(request.state);
+    if (current && current.expiresAt > now) return matches(current.request, request);
+    if (this.attempts.size >= 1024) {
+      this.pruneAttempts(now);
+      if (this.attempts.size >= 1024) return false;
+    }
+    this.attempts.set(request.state, { request, expiresAt: now + 5 * 60_000, windowStart: now, polls: 0 });
+    return true;
+  }
+
+  approvePoll(request: PollRequest, now: number): boolean {
+    const attempt = this.attempts.get(request.state);
+    if (!attempt || attempt.expiresAt <= now || !matches(attempt.request, request)) return false;
+    if (!attempt.issued) {
+      attempt.issued = this.issueCode(request.ownerId, request.challenge, request.instance, now);
+      attempt.expiresAt = attempt.issued.expiresAt;
+      attempt.polls = 0;
+    }
+    return true;
+  }
+
+  poll(state: string, instance: string, now: number) {
+    const attempt = this.attempts.get(state);
+    if (!attempt || attempt.expiresAt <= now || attempt.request.instance !== instance) {
+      return { status: 'expired' } as const;
+    }
+    // DSH polls once a second. Signal excessive retries with a transient HTTP error.
+    if (now - attempt.windowStart >= 1000) {
+      attempt.windowStart = now;
+      attempt.polls = 0;
+    }
+    if (attempt.polls >= 10) return undefined;
+    attempt.polls++;
+    return attempt.issued
+      ? { status: 'issued', code: attempt.issued.code } as const
+      : { status: 'pending' } as const;
+  }
+
+  private pruneAttempts(now: number): void {
+    for (const [state, attempt] of this.attempts) {
+      if (attempt.expiresAt <= now) this.attempts.delete(state);
+    }
+  }
+
   constructor(
     private readonly authCodes: AuthCodeStore,
     private readonly owners: OwnerStore,
@@ -92,6 +161,13 @@ export class OwnerAuthService {
     if (consumed.kind === 'invalid') {
       return { ok: false, error: 'invalid-code' };
     }
+    // Consumption also spends the code on a failed verifier or instance check.
+    for (const [state, attempt] of this.attempts) {
+      if (attempt.issued?.code === code) {
+        this.attempts.delete(state);
+        break;
+      }
+    }
     const record = consumed.record;
 
     // PKCE 校验：S256 only
@@ -131,6 +207,7 @@ export class OwnerAuthService {
 
   /** 清理过期授权码。 */
   prune(now: number): void {
+    this.pruneAttempts(now);
     this.authCodes.prune(now);
   }
 }
