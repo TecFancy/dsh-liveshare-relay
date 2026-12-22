@@ -7,7 +7,7 @@
  * - 断线时所有在途请求立即失败，不自动重放（非幂等操作不能重放）
  */
 
-import type { WebSocket } from 'ws';
+import type { WebSocket } from "ws";
 import {
   parseGatewayFrame,
   sendFrame,
@@ -15,9 +15,9 @@ import {
   type Frame,
   type ShareRpcFrame,
   type ShareRpcActor,
-} from '@deepseek-ai/dsh-experimental-liveshare-protocol';
-import type { RegistrationRequest } from './registration.js';
-import { safeEqual } from '../shared/crypto.js';
+} from "@deepseek-ai/dsh-experimental-liveshare-protocol";
+import type { RegistrationRequest } from "./registration.js";
+import { safeEqual } from "../shared/crypto.js";
 
 /** 一个在途请求。 */
 interface PendingRequest {
@@ -60,13 +60,20 @@ export class TunnelManager {
    * @param gatewayToken - 该连接的 gateway token。
    * @returns 连接代次。
    */
-  register(socket: WebSocket, registration: RegistrationRequest, gatewayToken: string): number {
+  register(
+    socket: WebSocket,
+    registration: RegistrationRequest,
+    gatewayToken: string,
+  ): number {
     const previous = this.connections.get(registration.shareId);
     if (previous !== undefined) {
       // 旧连接的所有在途请求立即失败，不重放
-      this.failPending(previous, new Error('owner reconnected, request abandoned'));
+      this.failPending(
+        previous,
+        new Error("owner reconnected, request abandoned"),
+      );
       try {
-        previous.socket.close(4000, 'replaced by a newer registration');
+        previous.socket.close(4000, "replaced by a newer registration");
       } catch {
         // 关闭失败不影响新连接
       }
@@ -85,13 +92,14 @@ export class TunnelManager {
     };
     this.connections.set(registration.shareId, connection);
 
-    socket.on('message', (data: unknown) => {
+    socket.on("message", (data: unknown) => {
       this.handleMessage(connection, data);
     });
-    socket.on('close', () => {
+    socket.on("close", () => {
       this.handleClose(connection);
     });
-    socket.on('error', () => {
+    socket.on("error", (error: Error) => {
+      console.warn(`Error: ${error}`);
       this.handleClose(connection);
     });
 
@@ -127,7 +135,7 @@ export class TunnelManager {
    * @returns 是否匹配当前连接。
    */
   verifyGatewayToken(shareId: string, token: string): boolean {
-    if (token === '') return false;
+    if (token === "") return false;
     const connection = this.connections.get(shareId);
     if (connection === undefined) return false;
     return safeEqual(connection.gatewayToken, token);
@@ -143,25 +151,29 @@ export class TunnelManager {
    * @returns owner 的应答。
    * @throws {Error} 分享不在线、pending 已满或请求超时时。
    */
-  async forward(shareId: string, body: unknown, actor: ShareRpcActor): Promise<{ status: number; body?: unknown }> {
+  async forward(
+    shareId: string,
+    body: unknown,
+    actor: ShareRpcActor,
+  ): Promise<{ status: number; body?: unknown }> {
     const connection = this.connections.get(shareId);
     if (connection === undefined) {
-      throw new Error('owner-offline');
+      throw new Error("owner-offline");
     }
     // pending 上限：防止一个访客用大量并发请求撑爆内存
     if (connection.pending.size >= MAX_PENDING_PER_SHARE) {
-      throw new Error('too-many-pending');
+      throw new Error("too-many-pending");
     }
 
     const id = connection.nextRequestId;
     connection.nextRequestId += 1;
 
-    const frame: ShareRpcFrame = { type: 'share-rpc', id, body, actor };
+    const frame: ShareRpcFrame = { type: "share-rpc", id, body, actor };
 
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         connection.pending.delete(id);
-        reject(new Error('request-timeout'));
+        reject(new Error("request-timeout"));
       }, REQUEST_TIMEOUT_MS);
 
       connection.pending.set(id, { id, resolve, reject, timer });
@@ -181,8 +193,8 @@ export class TunnelManager {
     if (pending === undefined) return;
     clearTimeout(pending.timer);
     connection.pending.delete(id);
-    pending.reject(new Error('cancelled'));
-    sendFrame(connection.socket, { type: 'share-rpc-cancel', id });
+    pending.reject(new Error("cancelled"));
+    sendFrame(connection.socket, { type: "share-rpc-cancel", id });
   }
 
   /**
@@ -192,10 +204,10 @@ export class TunnelManager {
   disconnect(shareId: string): void {
     const connection = this.connections.get(shareId);
     if (connection === undefined) return;
-    this.failPending(connection, new Error('share stopped'));
+    this.failPending(connection, new Error("share stopped"));
     this.connections.delete(shareId);
     try {
-      connection.socket.close(4001, 'share stopped');
+      connection.socket.close(4001, "share stopped");
     } catch {
       // 忽略
     }
@@ -217,12 +229,15 @@ export class TunnelManager {
     const frame = parseGatewayFrame(text);
     if (frame === undefined) return;
 
-    if (frame.type === 'share-rpc-res') {
+    if (frame.type === "share-rpc-res") {
       const pending = connection.pending.get(frame.id);
       if (pending === undefined) return;
       clearTimeout(pending.timer);
       connection.pending.delete(frame.id);
-      pending.resolve({ status: frame.status, ...(frame.body === undefined ? {} : { body: frame.body }) });
+      pending.resolve({
+        status: frame.status,
+        ...(frame.body === undefined ? {} : { body: frame.body }),
+      });
     }
   }
 
@@ -231,7 +246,7 @@ export class TunnelManager {
     // 只有当前连接关闭才清理；被替换的旧连接关闭不影响新连接
     if (current !== connection) return;
     this.connections.delete(connection.registration.shareId);
-    this.failPending(connection, new Error('owner-disconnected'));
+    this.failPending(connection, new Error("owner-disconnected"));
   }
 
   private failPending(connection: OwnerConnection, error: Error): void {

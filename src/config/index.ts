@@ -51,16 +51,16 @@ export interface RelayConfig {
 export const OWNER_STREAM_IDLE_TTL_MS = 120_000;
 
 const DEFAULTS = {
-  host: '127.0.0.1',
+  host: "127.0.0.1",
   port: 8787,
-  publicUrl: '',
-  databasePath: './data/relay.db',
-  usersFile: './data/users.yaml',
+  publicUrl: "",
+  databasePath: "./data/relay.db",
+  usersFile: "./data/users.yaml",
   ownerCredentialTtlMs: 7 * 24 * 3600_000,
   ownerAuthCodeTtlMs: 60_000,
   sessionTtlMs: 12 * 3600_000,
   maxRequestBodyBytes: 4 * 1024 * 1024,
-  maxWebSocketPayloadBytes: 8 * 1024 * 1024,
+  maxWebSocketPayloadBytes: 32 * 1024 * 1024,
   assetCacheMaxBytes: 64 * 1024 * 1024,
   assetCacheEntryMaxBytes: 2 * 1024 * 1024,
   streamIdleTtlMs: 90_000,
@@ -75,34 +75,54 @@ const DEFAULTS = {
 export class ConfigError extends Error {
   constructor(message: string) {
     super(message);
-    this.name = 'ConfigError';
+    this.name = "ConfigError";
   }
 }
 
-function readString(env: NodeJS.ProcessEnv, name: string, fallback: string): string {
+function readString(
+  env: NodeJS.ProcessEnv,
+  name: string,
+  fallback: string,
+): string {
   const raw = env[name];
-  return raw === undefined || raw === '' ? fallback : raw;
+  return raw === undefined || raw === "" ? fallback : raw;
 }
 
-function readInt(env: NodeJS.ProcessEnv, name: string, fallback: number, min: number, max: number): number {
+function readInt(
+  env: NodeJS.ProcessEnv,
+  name: string,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
   const raw = env[name];
-  if (raw === undefined || raw === '') return fallback;
+  if (raw === undefined || raw === "") return fallback;
   const value = Number(raw);
   if (!Number.isSafeInteger(value)) {
-    throw new ConfigError(`${name} must be an integer, received ${JSON.stringify(raw)}`);
+    throw new ConfigError(
+      `${name} must be an integer, received ${JSON.stringify(raw)}`,
+    );
   }
   if (value < min || value > max) {
-    throw new ConfigError(`${name} must be between ${String(min)} and ${String(max)}, received ${String(value)}`);
+    throw new ConfigError(
+      `${name} must be between ${String(min)} and ${String(max)}, received ${String(value)}`,
+    );
   }
   return value;
 }
 
-function readBool(env: NodeJS.ProcessEnv, name: string, fallback: boolean): boolean {
+function readBool(
+  env: NodeJS.ProcessEnv,
+  name: string,
+  fallback: boolean,
+): boolean {
   const raw = env[name];
-  if (raw === undefined || raw === '') return fallback;
-  if (raw === 'true' || raw === '1') return true;
-  if (raw === 'false' || raw === '0') return false;
-  throw new ConfigError(`${name} must be true/false/1/0, received ${JSON.stringify(raw)}`);
+  if (raw === undefined || raw === "") return fallback;
+  if (raw === "true" || raw === "1") return true;
+  if (raw === "false" || raw === "0") return false;
+  throw new ConfigError(
+    `${name} must be true/false/1/0, received ${JSON.stringify(raw)}`,
+  );
 }
 
 /**
@@ -112,15 +132,17 @@ function readBool(env: NodeJS.ProcessEnv, name: string, fallback: boolean): bool
  * 比启动失败更难排查。宁可启动时明确报错。
  */
 function readSigningSecret(env: NodeJS.ProcessEnv): Buffer {
-  const raw = env['RELAY_SIGNING_SECRET'];
-  if (raw === undefined || raw === '') {
+  const raw = env["RELAY_SIGNING_SECRET"];
+  if (raw === undefined || raw === "") {
     throw new ConfigError(
-      'RELAY_SIGNING_SECRET is required. Generate one with: node -e "console.log(require(\'node:crypto\').randomBytes(32).toString(\'base64url\'))"',
+      "RELAY_SIGNING_SECRET is required. Generate one with: node -e \"console.log(require('node:crypto').randomBytes(32).toString('base64url'))\"",
     );
   }
-  const secret = Buffer.from(raw, 'base64url');
+  const secret = Buffer.from(raw, "base64url");
   if (secret.length < 32) {
-    throw new ConfigError(`RELAY_SIGNING_SECRET must decode to at least 32 bytes, received ${String(secret.length)}`);
+    throw new ConfigError(
+      `RELAY_SIGNING_SECRET must decode to at least 32 bytes, received ${String(secret.length)}`,
+    );
   }
   return secret;
 }
@@ -132,24 +154,30 @@ function readSigningSecret(env: NodeJS.ProcessEnv): Buffer {
  * 分享链接生成出错。
  */
 function readPublicUrl(env: NodeJS.ProcessEnv): string {
-  const raw = readString(env, 'RELAY_PUBLIC_URL', DEFAULTS.publicUrl);
-  if (raw === '') return '';
+  const raw = readString(env, "RELAY_PUBLIC_URL", DEFAULTS.publicUrl);
+  if (raw === "") return "";
   let url: URL;
   try {
     url = new URL(raw);
   } catch {
-    throw new ConfigError(`RELAY_PUBLIC_URL must be an absolute URL, received ${JSON.stringify(raw)}`);
+    throw new ConfigError(
+      `RELAY_PUBLIC_URL must be an absolute URL, received ${JSON.stringify(raw)}`,
+    );
   }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-    throw new ConfigError(`RELAY_PUBLIC_URL must use http or https, received ${JSON.stringify(url.protocol)}`);
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new ConfigError(
+      `RELAY_PUBLIC_URL must use http or https, received ${JSON.stringify(url.protocol)}`,
+    );
   }
-  if (url.username !== '' || url.password !== '') {
-    throw new ConfigError('RELAY_PUBLIC_URL must not include credentials');
+  if (url.username !== "" || url.password !== "") {
+    throw new ConfigError("RELAY_PUBLIC_URL must not include credentials");
   }
-  if (url.search !== '' || url.hash !== '') {
-    throw new ConfigError('RELAY_PUBLIC_URL must not include a query or fragment');
+  if (url.search !== "" || url.hash !== "") {
+    throw new ConfigError(
+      "RELAY_PUBLIC_URL must not include a query or fragment",
+    );
   }
-  return url.href.replace(/\/+$/u, '');
+  return url.href.replace(/\/+$/u, "");
 }
 
 /**
@@ -159,7 +187,13 @@ function readPublicUrl(env: NodeJS.ProcessEnv): string {
  * @throws {ConfigError} 任何字段非法时。
  */
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): RelayConfig {
-  const streamIdleTtlMs = readInt(env, 'RELAY_STREAM_IDLE_TTL_MS', DEFAULTS.streamIdleTtlMs, 1_000, OWNER_STREAM_IDLE_TTL_MS - 1);
+  const streamIdleTtlMs = readInt(
+    env,
+    "RELAY_STREAM_IDLE_TTL_MS",
+    DEFAULTS.streamIdleTtlMs,
+    1_000,
+    OWNER_STREAM_IDLE_TTL_MS - 1,
+  );
   // owner 侧 120 秒没被轮询就回收流；relay 的 TTL 必须严格小于它，否则会出现
   // 「relay 以为流还在、owner 已经回收」的窗口。
   if (streamIdleTtlMs >= OWNER_STREAM_IDLE_TTL_MS) {
@@ -169,24 +203,90 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RelayConfig {
   }
 
   return {
-    host: readString(env, 'RELAY_HOST', DEFAULTS.host),
-    port: readInt(env, 'RELAY_PORT', DEFAULTS.port, 1, 65_535),
+    host: readString(env, "RELAY_HOST", DEFAULTS.host),
+    port: readInt(env, "RELAY_PORT", DEFAULTS.port, 1, 65_535),
     publicUrl: readPublicUrl(env),
-    databasePath: readString(env, 'RELAY_DATABASE_PATH', DEFAULTS.databasePath),
-    usersFile: readString(env, 'RELAY_USERS_FILE', DEFAULTS.usersFile),
+    databasePath: readString(env, "RELAY_DATABASE_PATH", DEFAULTS.databasePath),
+    usersFile: readString(env, "RELAY_USERS_FILE", DEFAULTS.usersFile),
     signingSecret: readSigningSecret(env),
-    ownerCredentialTtlMs: readInt(env, 'RELAY_OWNER_CREDENTIAL_TTL_MS', DEFAULTS.ownerCredentialTtlMs, 60_000, 365 * 24 * 3600_000),
-    ownerAuthCodeTtlMs: readInt(env, 'RELAY_OWNER_AUTH_CODE_TTL_MS', DEFAULTS.ownerAuthCodeTtlMs, 10_000, 600_000),
-    sessionTtlMs: readInt(env, 'RELAY_SESSION_TTL_MS', DEFAULTS.sessionTtlMs, 60_000, 30 * 24 * 3600_000),
-    maxRequestBodyBytes: readInt(env, 'RELAY_MAX_REQUEST_BODY_BYTES', DEFAULTS.maxRequestBodyBytes, 1_024, 64 * 1024 * 1024),
-    maxWebSocketPayloadBytes: readInt(env, 'RELAY_MAX_WS_PAYLOAD_BYTES', DEFAULTS.maxWebSocketPayloadBytes, 1_024, 64 * 1024 * 1024),
-    assetCacheMaxBytes: readInt(env, 'RELAY_ASSET_CACHE_MAX_BYTES', DEFAULTS.assetCacheMaxBytes, 0, 1024 * 1024 * 1024),
-    assetCacheEntryMaxBytes: readInt(env, 'RELAY_ASSET_CACHE_ENTRY_MAX_BYTES', DEFAULTS.assetCacheEntryMaxBytes, 0, 64 * 1024 * 1024),
+    ownerCredentialTtlMs: readInt(
+      env,
+      "RELAY_OWNER_CREDENTIAL_TTL_MS",
+      DEFAULTS.ownerCredentialTtlMs,
+      60_000,
+      365 * 24 * 3600_000,
+    ),
+    ownerAuthCodeTtlMs: readInt(
+      env,
+      "RELAY_OWNER_AUTH_CODE_TTL_MS",
+      DEFAULTS.ownerAuthCodeTtlMs,
+      10_000,
+      600_000,
+    ),
+    sessionTtlMs: readInt(
+      env,
+      "RELAY_SESSION_TTL_MS",
+      DEFAULTS.sessionTtlMs,
+      60_000,
+      30 * 24 * 3600_000,
+    ),
+    maxRequestBodyBytes: readInt(
+      env,
+      "RELAY_MAX_REQUEST_BODY_BYTES",
+      DEFAULTS.maxRequestBodyBytes,
+      1_024,
+      64 * 1024 * 1024,
+    ),
+    maxWebSocketPayloadBytes: readInt(
+      env,
+      "RELAY_MAX_WS_PAYLOAD_BYTES",
+      DEFAULTS.maxWebSocketPayloadBytes,
+      1_024,
+      64 * 1024 * 1024,
+    ),
+    assetCacheMaxBytes: readInt(
+      env,
+      "RELAY_ASSET_CACHE_MAX_BYTES",
+      DEFAULTS.assetCacheMaxBytes,
+      0,
+      1024 * 1024 * 1024,
+    ),
+    assetCacheEntryMaxBytes: readInt(
+      env,
+      "RELAY_ASSET_CACHE_ENTRY_MAX_BYTES",
+      DEFAULTS.assetCacheEntryMaxBytes,
+      0,
+      64 * 1024 * 1024,
+    ),
     streamIdleTtlMs,
-    maxStreamsPerViewer: readInt(env, 'RELAY_MAX_STREAMS_PER_VIEWER', DEFAULTS.maxStreamsPerViewer, 1, 1_000),
-    maxStreamsPerShare: readInt(env, 'RELAY_MAX_STREAMS_PER_SHARE', DEFAULTS.maxStreamsPerShare, 1, 10_000),
-    loginMaxAttempts: readInt(env, 'RELAY_LOGIN_MAX_ATTEMPTS', DEFAULTS.loginMaxAttempts, 1, 1_000),
-    loginWindowMs: readInt(env, 'RELAY_LOGIN_WINDOW_MS', DEFAULTS.loginWindowMs, 1_000, 24 * 3600_000),
-    trustProxy: readBool(env, 'RELAY_TRUST_PROXY', DEFAULTS.trustProxy),
+    maxStreamsPerViewer: readInt(
+      env,
+      "RELAY_MAX_STREAMS_PER_VIEWER",
+      DEFAULTS.maxStreamsPerViewer,
+      1,
+      1_000,
+    ),
+    maxStreamsPerShare: readInt(
+      env,
+      "RELAY_MAX_STREAMS_PER_SHARE",
+      DEFAULTS.maxStreamsPerShare,
+      1,
+      10_000,
+    ),
+    loginMaxAttempts: readInt(
+      env,
+      "RELAY_LOGIN_MAX_ATTEMPTS",
+      DEFAULTS.loginMaxAttempts,
+      1,
+      1_000,
+    ),
+    loginWindowMs: readInt(
+      env,
+      "RELAY_LOGIN_WINDOW_MS",
+      DEFAULTS.loginWindowMs,
+      1_000,
+      24 * 3600_000,
+    ),
+    trustProxy: readBool(env, "RELAY_TRUST_PROXY", DEFAULTS.trustProxy),
   };
 }

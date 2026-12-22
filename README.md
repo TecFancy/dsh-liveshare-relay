@@ -109,7 +109,7 @@ HTTP.
 | `RELAY_ASSET_CACHE_MAX_BYTES` | no | `67108864` | Asset cache budget (0 disables) |
 | `RELAY_ASSET_CACHE_ENTRY_MAX_BYTES` | no | `2097152` | Largest cached asset |
 | `RELAY_MAX_REQUEST_BODY_BYTES` | no | `4194304` | HTTP request body cap |
-| `RELAY_MAX_WS_PAYLOAD_BYTES` | no | `8388608` | Owner WebSocket frame cap (plugin bundle frames can exceed 8 MB) |
+| `RELAY_MAX_WS_PAYLOAD_BYTES` | no | `33554432` | Owner WebSocket frame cap (plugin bundle frames can exceed 32 MB) |
 | `RELAY_OWNER_CREDENTIAL_TTL_MS` | no | `604800000` | Owner credential lifetime (7 days) |
 | `RELAY_OWNER_AUTH_CODE_TTL_MS` | no | `60000` | Authorization code lifetime |
 | `RELAY_SESSION_TTL_MS` | no | `43200000` | Login session lifetime (12 hours) |
