@@ -60,6 +60,7 @@ describe("ShareStore", () => {
     sessionTitle: "Test Session",
     accessMode: "selected" as const,
     sessionMode: "view" as const,
+    policy: "interactive" as const,
     allowsFork: false,
     allowedSubjectIds: ["relay:default:viewer-1"],
     expiresAt: undefined,
@@ -344,6 +345,7 @@ describe("ShareStore.claim（并发安全）", () => {
     sessionTitle: "Test",
     accessMode: "open" as const,
     sessionMode: "view" as const,
+    policy: "interactive" as const,
     allowsFork: false,
     allowedSubjectIds: [],
     expiresAt: undefined,
@@ -387,6 +389,7 @@ describe("ShareStore.claim（并发安全）", () => {
       sessionTitle: "Real Title",
       accessMode: "selected",
       sessionMode: "write",
+      policy: "interactive",
       allowsFork: true,
       allowedSubjectIds: ["relay:default:v1"],
       expiresAt: undefined,
@@ -434,6 +437,7 @@ describe("share 分享者展示事实持久化（schema v2）", () => {
       sessionTitle: "Persist",
       accessMode: "open",
       sessionMode: "view",
+      policy: "interactive",
       allowsFork: false,
       allowedSubjectIds: [],
       expiresAt: undefined,
@@ -454,6 +458,7 @@ describe("share 分享者展示事实持久化（schema v2）", () => {
       sessionTitle: "Persist",
       accessMode: "open",
       sessionMode: "view",
+      policy: "interactive",
       allowsFork: false,
       allowedSubjectIds: [],
       expiresAt: undefined,
@@ -505,8 +510,8 @@ describe("share 分享者展示事实持久化（schema v2）", () => {
       const row = migrated.db.prepare("PRAGMA user_version").get() as {
         user_version: number;
       };
-      // v3：shares 补两列 + users/user_roles 建表
-      expect(row.user_version).toBe(3);
+      // v4：shares 补 owner_display_name/dsh_version + policy，建 users/user_roles
+      expect(row.user_version).toBe(4);
       const read = migrated.shares.get("legacy-share");
       expect(read?.sessionTitle).toBe("Legacy");
       expect(read?.ownerDisplayName).toBeUndefined();
@@ -526,6 +531,65 @@ describe("share 分享者展示事实持久化（schema v2）", () => {
   });
 });
 
+describe("политика шара (schema v4)", () => {
+  const owner = {
+    ownerId: "owner-1",
+    subjectId: "sub-1",
+    displayName: "Owner",
+    providerId: "relay",
+    tenantId: "default",
+  };
+
+  const base = {
+    shareId: "share-policy",
+    ownerId: "owner-1",
+    sessionId: "session-1",
+    sessionTitle: "Policy",
+    accessMode: "open" as const,
+    sessionMode: "view" as const,
+    policy: "interactive" as const,
+    allowsFork: false,
+    allowedSubjectIds: [],
+    expiresAt: undefined,
+    stopped: false,
+    createdAt: 1_000,
+    accessVersion: 1,
+  };
+
+  it("политика по умолчанию — interactive", () => {
+    stores.owners.upsert(owner);
+    stores.shares.create(base);
+    expect(stores.shares.get("share-policy")?.policy).toBe("interactive");
+  });
+
+  it("create сохраняет watch-only", () => {
+    stores.owners.upsert(owner);
+    stores.shares.create({ ...base, policy: "watch-only" });
+    expect(stores.shares.get("share-policy")?.policy).toBe("watch-only");
+  });
+
+  it("setPolicy меняет политику и увеличивает access_version", () => {
+    stores.owners.upsert(owner);
+    stores.shares.create(base);
+    expect(stores.shares.setPolicy("share-policy", "watch-only")).toBe(true);
+    const read = stores.shares.get("share-policy");
+    expect(read?.policy).toBe("watch-only");
+    expect(read?.accessVersion).toBe(2);
+  });
+
+  it("setPolicy на несуществующем шаре возвращает false", () => {
+    expect(stores.shares.setPolicy("nope", "watch-only")).toBe(false);
+  });
+
+  it("claim создаёт placeholder с interactive", () => {
+    stores.owners.upsert(owner);
+    expect(stores.shares.claim("share-claim-policy", "owner-1", 2_000)).toBe(
+      "claimed",
+    );
+    expect(stores.shares.get("share-claim-policy")?.policy).toBe("interactive");
+  });
+});
+
 describe("migration 幂等性", () => {
   it("重复打开同一数据库不报错", () => {
     const dir = mkdtempSync(join(tmpdir(), "relay-mig-"));
@@ -538,8 +602,8 @@ describe("migration 幂等性", () => {
       const row = second.db.prepare("PRAGMA user_version").get() as {
         user_version: number;
       };
-      // 当前 schema 版本（v3：users/user_roles）
-      expect(row.user_version).toBe(3);
+      // 当前 schema 版本（v4：users/user_roles + shares.policy）
+      expect(row.user_version).toBe(4);
       second.db.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });

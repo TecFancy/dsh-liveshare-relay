@@ -102,6 +102,7 @@ export async function runUserCommand(
   const parsed = parseArgs(args);
   const service = new AdminService({
     users: stores.users,
+    shares: stores.shares,
     audit: stores.audit,
     now: () => Date.now(),
   });

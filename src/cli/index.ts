@@ -6,9 +6,11 @@
 
 import { openStores } from "../store/index.js";
 import { runUserCommand } from "./user.js";
+import { runShareCommand } from "./share.js";
 
 const USAGE =
-  "usage: relay user <add|remove|list|reset-password|set-role|disable|enable|import|export>\n";
+  "usage: relay user <add|remove|list|reset-password|set-role|disable|enable|import|export>\n" +
+  "       relay share set-policy <shareId> watch-only|interactive\n";
 
 /**
  * Выполнить CLI-команду.
@@ -17,7 +19,7 @@ const USAGE =
  */
 export async function runCli(argv: readonly string[]): Promise<number> {
   const group = argv[0];
-  if (group !== "user") {
+  if (group !== "user" && group !== "share") {
     process.stderr.write(USAGE);
     return 2;
   }
@@ -26,6 +28,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
   const dbPath = process.env["RELAY_DATABASE_PATH"] ?? "./data/relay.db";
   const stores = openStores(dbPath);
   try {
+    if (group === "share") return await runShareCommand(command, rest, stores);
     return await runUserCommand(command, rest, stores);
   } finally {
     stores.db.close();

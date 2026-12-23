@@ -27,6 +27,8 @@ no anonymous viewer path.
   fork switch, share expiry.
 - Opaque forwarding of `call` / `stream-*` frames and page assets; the relay never parses tool
   traffic and never forwards viewer-supplied identity.
+- Per-share `watch-only` policy: the relay drops interactive viewer → host `call` frames (they never
+  reach the host) and answers `watch_only_denied`, while stream reads keep working.
 - Full rc.5 viewer contract, including `GET /__liveshare/context` (page state: mode, reason, owner
   identity, online flag) and viewer sign-in entry `GET /__liveshare/auth/start`.
 - Viewer share directory at `/` (the target of DSH's "back to share list" and brand links).
@@ -113,6 +115,8 @@ HTTP.
 | `RELAY_STREAM_IDLE_TTL_MS` | no | `90000` | Must be < 120000 (the owner's own TTL) |
 | `RELAY_MAX_STREAMS_PER_VIEWER` | no | `64` | Tracked streams per viewer (LRU eviction, then hard limit) |
 | `RELAY_MAX_STREAMS_PER_SHARE` | no | `256` | Hard per-share stream ceiling |
+| `RELAY_DENIED_FRAME_MAX_ATTEMPTS` | no | `60` | Watch-only refusals per viewer per window before `429` |
+| `RELAY_DENIED_FRAME_WINDOW_MS` | no | `60000` | Window for the watch-only refusal limit |
 | `RELAY_ASSET_CACHE_MAX_BYTES` | no | `67108864` | Asset cache budget (0 disables) |
 | `RELAY_ASSET_CACHE_ENTRY_MAX_BYTES` | no | `2097152` | Largest cached asset |
 | `RELAY_MAX_REQUEST_BODY_BYTES` | no | `4194304` | HTTP request body cap |
@@ -158,12 +162,37 @@ Roles:
 |---|---|
 | `owner` | May authorize a DSH host and publish shares. |
 | `viewer` | May sign in to read and interact with shared sessions. |
-| `watch-only` | May sign in read-only (capability flag; the relay forwards an opaque tunnel). |
+| `watch-only` | May sign in, but the relay drops interactive ops for this user on any share (read-only). |
 | `banned` | Authentication is refused outright. |
 | `admin` | May call the admin API, in addition to `RELAY_ADMIN_TOKEN`. |
 
 One account may hold several roles (an owner usually also reads its own shares). Startup only needs
 at least one user; the `owner` role is checked at login time.
+
+### Share policy: interactive vs watch-only
+
+A share carries a `policy` of `interactive` (default) or `watch-only`. The DSH host may pass it as
+the `policy` registration query parameter; when it does not, the share is `interactive` and the
+relay behaves exactly as before.
+
+In `watch-only`, the relay drops viewer → host interactive ops (`call`) **before forwarding** — the
+host never receives them — and answers `403 {"error":"watch_only_denied"}`. Stream reads
+(`stream-open` / `stream-next` / `stream-cancel`) and page assets keep working, so the viewer still
+sees output and state. The effective mode is `watch-only` when the share policy is `watch-only`
+**or** the user lacks `canInteract` (roles `watch-only` / `banned`).
+
+This is **not** DSH's `sessionMode: view`: `view` only hides the composer client-side, while
+`watch-only` is enforced at the relay. See [docs/protocol-notes.md](docs/protocol-notes.md) for the
+channel classification.
+
+Change the policy without a restart via the CLI (the admin fallback for hosts that do not send it):
+
+```sh
+dsh-liveshare-relay share set-policy <shareId> watch-only|interactive
+```
+
+Refused frames are audited (`viewer.frame.denied`, type/user/share, no contents) and rate limited
+per viewer (`RELAY_DENIED_FRAME_MAX_ATTEMPTS` / `RELAY_DENIED_FRAME_WINDOW_MS`).
 
 ### User CLI
 
@@ -177,6 +206,7 @@ dsh-liveshare-relay user disable <id>
 dsh-liveshare-relay user enable <id>
 dsh-liveshare-relay user import <path>
 dsh-liveshare-relay user export <path>
+dsh-liveshare-relay share set-policy <shareId> watch-only|interactive
 ```
 
 When `--password` is omitted, a random password is generated and printed. The CLI refuses to remove
@@ -197,6 +227,7 @@ The admin API is disabled while `RELAY_ADMIN_TOKEN` is empty. When set, it is re
 | `DELETE` | `/__liveshare/admin/users/:id` | Delete a user |
 | `POST` | `/__liveshare/admin/users/:id/password` | Reset the password |
 | `PUT` | `/__liveshare/admin/users/:id/roles` | Replace the role set |
+| `PUT` | `/__liveshare/admin/shares/:id/policy` | Set a share policy (`{policy}`) |
 | `GET` | `/__liveshare/admin/audit` | Recent audit events |
 | `GET` | `/__liveshare/admin/health` | Liveness probe |
 
@@ -284,6 +315,9 @@ DSH. Two relay-owned surfaces help navigation:
   `200` with `capabilities.sessionModeReason` because the rc.5 client only maps `404`/`401` statuses
   itself; denied responses are redacted to the reason, the share's access tier, and the reader's own
   identity — never the owner's name, the allowlist, or the online flag.
+- Relay `watch-only` is enforced server-side and is independent of the page's DSH `sessionMode`: a
+  `view` tier only hides the composer, it does not stop a crafted `call` from reaching the host. Only
+  the relay policy (and the `watch-only` role) do.
 
 Plugin panels that call owner-only host routes (for example a third-party subscription manager that
 registers raw `/api/...` fetch routes) cannot be authorized by LiveShare; the owner refuses them and
@@ -310,7 +344,8 @@ package (`@deepseek-ai/dsh-experimental-liveshare-protocol`) is used only for fr
 helpers, and the viewer carrier script, which are plain functions.
 
 See [docs/protocol-gaps.md](docs/protocol-gaps.md) for the wire facts this relay relies on and the
-ones still unverified.
+ones still unverified. See [docs/protocol-notes.md](docs/protocol-notes.md) for the viewer → host
+channel classification that backs the `watch-only` filter.
 
 ## Compatibility
 

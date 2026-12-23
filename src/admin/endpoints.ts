@@ -59,6 +59,7 @@ function toUserView(user: StoredUser): Record<string, unknown> {
 function statusForAdminError(code: AdminErrorCode): number {
   switch (code) {
     case "user-not-found":
+    case "share-not-found":
       return 404;
     case "user-exists":
     case "last-owner":
@@ -67,6 +68,7 @@ function statusForAdminError(code: AdminErrorCode): number {
     case "invalid-user-id":
     case "invalid-password":
     case "invalid-role":
+    case "invalid-policy":
       return 400;
   }
 }
@@ -260,6 +262,36 @@ async function setRoles(
 }
 
 /**
+ * `PUT /__liveshare/admin/shares/:id/policy`.
+ *
+ * Аудит пишет сам сервис (`share.policy.changed`), поэтому здесь `recordAudit`
+ * не дублируется.
+ */
+async function setSharePolicy(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: AdminDeps,
+  shareId: string,
+): Promise<void> {
+  const parsed = await readJsonObject(req, deps);
+  if (!parsed.ok) {
+    sendJson(res, parsed.status, { error: "invalid-request" });
+    return;
+  }
+  const policy =
+    typeof parsed.body["policy"] === "string" ? parsed.body["policy"] : "";
+  const outcome = deps.service.setSharePolicy(shareId, policy);
+  if (!outcome.ok) {
+    sendJson(res, statusForAdminError(outcome.error), { error: outcome.error });
+    return;
+  }
+  sendJson(res, 200, {
+    shareId: outcome.value.shareId,
+    policy: outcome.value.policy,
+  });
+}
+
+/**
  * Маршрутизировать админ-запрос.
  * @param req - запрос.
  * @param res - ответ.
@@ -358,6 +390,20 @@ export async function routeAdmin(
     }
     if (action === "roles" && method === "PUT") {
       await setRoles(req, res, deps, userId);
+      return true;
+    }
+    return methodNotAllowed(res);
+  }
+
+  if (
+    segments.length === 3 &&
+    segments[0] === "shares" &&
+    segments[2] === "policy"
+  ) {
+    const shareId = decodeURIComponent(segments[1] ?? "");
+    if (shareId === "") return methodNotAllowed(res);
+    if (method === "PUT") {
+      await setSharePolicy(req, res, deps, shareId);
       return true;
     }
     return methodNotAllowed(res);

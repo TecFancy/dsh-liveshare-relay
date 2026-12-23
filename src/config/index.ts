@@ -41,6 +41,10 @@ export interface RelayConfig {
   readonly maxStreamsPerViewer: number;
   /** 每个 share 最多同时持有的 stream 数。 */
   readonly maxStreamsPerShare: number;
+  /** Лимит отклонённых watch-only кадров: сколько отказов допускается в окне на зрителя. */
+  readonly deniedFrameMaxAttempts: number;
+  /** Лимит отклонённых watch-only кадров: длина окна (мс). */
+  readonly deniedFrameWindowMs: number;
   /** 登录失败限速：窗口内最大尝试次数。 */
   readonly loginMaxAttempts: number;
   /** 登录失败限速：窗口长度（毫秒）。 */
@@ -76,6 +80,8 @@ const DEFAULTS = {
   streamIdleTtlMs: 90_000,
   maxStreamsPerViewer: 64,
   maxStreamsPerShare: 256,
+  deniedFrameMaxAttempts: 60,
+  deniedFrameWindowMs: 60_000,
   loginMaxAttempts: 10,
   loginWindowMs: 15 * 60_000,
   trustProxy: false,
@@ -313,6 +319,20 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RelayConfig {
       DEFAULTS.maxStreamsPerShare,
       1,
       10_000,
+    ),
+    deniedFrameMaxAttempts: readInt(
+      env,
+      "RELAY_DENIED_FRAME_MAX_ATTEMPTS",
+      DEFAULTS.deniedFrameMaxAttempts,
+      1,
+      10_000,
+    ),
+    deniedFrameWindowMs: readInt(
+      env,
+      "RELAY_DENIED_FRAME_WINDOW_MS",
+      DEFAULTS.deniedFrameWindowMs,
+      1_000,
+      24 * 3600_000,
     ),
     loginMaxAttempts: readInt(
       env,

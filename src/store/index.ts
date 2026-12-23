@@ -17,7 +17,15 @@ import {
 } from "../auth/roles.js";
 
 /** 当前 schema 版本。每次改表结构都要 +1 并加一段 migration。 */
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
+
+/**
+ * 策略分享：`interactive` (по умолчанию) или `watch-only`.
+ *
+ * Отдельно от DSH-`sessionMode` (`view`/`write`): `sessionMode` — флаг DSH, который
+ * клиент показывает сам; `watch-only` — политика релея, которую он реально применяет.
+ */
+export type SharePolicy = "interactive" | "watch-only";
 
 /** 一个 owner 的持久化记录。 */
 export interface OwnerRecord {
@@ -44,6 +52,8 @@ export interface ShareRecord {
   readonly sessionTitle: string;
   readonly accessMode: "open" | "selected";
   readonly sessionMode: "view" | "write";
+  /** Политика релея: `interactive` пропускает все ops, `watch-only` — только чтение. */
+  readonly policy: SharePolicy;
   readonly allowsFork: boolean;
   readonly allowedSubjectIds: readonly string[];
   readonly expiresAt: number | undefined;
@@ -215,6 +225,14 @@ function applyMigrations(db: DatabaseSync, current: number): void {
       CREATE INDEX IF NOT EXISTS idx_user_roles_role ON user_roles(role);
     `);
   }
+  if (current < 4) {
+    // v4：политика шара interactive/watch-only. Существующие шары получают
+    // `interactive` — обратная совместимость: раньше owner политику не передавал.
+    db.exec(`
+      ALTER TABLE shares ADD COLUMN policy TEXT NOT NULL DEFAULT 'interactive'
+        CHECK (policy IN ('interactive', 'watch-only'));
+    `);
+  }
 }
 
 /** 空字符串按「没有该值」存 NULL，避免用空串覆盖已持久化的展示事实。 */
@@ -231,6 +249,7 @@ function toShareRecord(row: Record<string, unknown>): ShareRecord {
     sessionTitle: String(row["session_title"]),
     accessMode: row["access_mode"] === "selected" ? "selected" : "open",
     sessionMode: row["session_mode"] === "write" ? "write" : "view",
+    policy: row["policy"] === "watch-only" ? "watch-only" : "interactive",
     allowsFork: Number(row["allows_fork"]) === 1,
     allowedSubjectIds: JSON.parse(
       String(row["allowed_subject_ids"]),
@@ -277,10 +296,10 @@ export class ShareStore {
     }
     this.db
       .prepare(
-        `INSERT INTO shares (share_id, owner_id, session_id, session_title, access_mode, session_mode,
+        `INSERT INTO shares (share_id, owner_id, session_id, session_title, access_mode, session_mode, policy,
            allows_fork, allowed_subject_ids, expires_at, stopped, created_at, access_version,
            owner_display_name, dsh_version)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         record.shareId,
@@ -289,6 +308,7 @@ export class ShareStore {
         record.sessionTitle,
         record.accessMode,
         record.sessionMode,
+        record.policy,
         record.allowsFork ? 1 : 0,
         JSON.stringify(record.allowedSubjectIds),
         record.expiresAt ?? null,
@@ -304,7 +324,7 @@ export class ShareStore {
   update(record: ShareRecord): void {
     this.db
       .prepare(
-        `UPDATE shares SET session_id = ?, session_title = ?, access_mode = ?, session_mode = ?,
+        `UPDATE shares SET session_id = ?, session_title = ?, access_mode = ?, session_mode = ?, policy = ?,
            allows_fork = ?, allowed_subject_ids = ?, expires_at = ?, stopped = ?,
            owner_display_name = COALESCE(?, owner_display_name), dsh_version = COALESCE(?, dsh_version),
            access_version = access_version + 1
@@ -315,6 +335,7 @@ export class ShareStore {
         record.sessionTitle,
         record.accessMode,
         record.sessionMode,
+        record.policy,
         record.allowsFork ? 1 : 0,
         JSON.stringify(record.allowedSubjectIds),
         record.expiresAt ?? null,
@@ -377,9 +398,9 @@ export class ShareStore {
         // 真正的注册信息（sessionId 等）由 WebSocket 注册时补全。
         this.db
           .prepare(
-            `INSERT INTO shares (share_id, owner_id, session_id, session_title, access_mode, session_mode,
+            `INSERT INTO shares (share_id, owner_id, session_id, session_title, access_mode, session_mode, policy,
                allows_fork, allowed_subject_ids, expires_at, stopped, created_at, access_version)
-             VALUES (?, ?, '', '', 'open', 'view', 0, '[]', NULL, 0, ?, 1)`,
+             VALUES (?, ?, '', '', 'open', 'view', 'interactive', 0, '[]', NULL, 0, ?, 1)`,
           )
           .run(shareId, ownerId, now);
         this.db.exec("COMMIT");
@@ -410,6 +431,24 @@ export class ShareStore {
         "UPDATE shares SET stopped = 1, access_version = access_version + 1 WHERE share_id = ? AND owner_id = ? AND stopped = 0",
       )
       .run(shareId, ownerId);
+    return Number(result.changes) > 0;
+  }
+
+  /**
+   * Сменить политику шара (админ-fallback, когда owner политику не передал).
+   *
+   * Не привязано к owner: это админская операция релея. Версию ACL увеличиваем,
+   * чтобы owner при следующем чтении ACL увидел изменение.
+   * @param shareId - 分享 id。
+   * @param policy - новая политика。
+   * @returns 是否更新了一个存在的分享。
+   */
+  setPolicy(shareId: string, policy: SharePolicy): boolean {
+    const result = this.db
+      .prepare(
+        "UPDATE shares SET policy = ?, access_version = access_version + 1 WHERE share_id = ?",
+      )
+      .run(policy, shareId);
     return Number(result.changes) > 0;
   }
 

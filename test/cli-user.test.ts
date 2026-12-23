@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openStores, type Stores } from "../src/store/index.js";
 import { runUserCommand } from "../src/cli/user.js";
+import { runShareCommand } from "../src/cli/share.js";
 import { bootstrapUsersFromYaml } from "../src/auth/import.js";
 
 describe("runUserCommand", () => {
@@ -132,5 +133,67 @@ describe("bootstrapUsersFromYaml", () => {
     expect(
       bootstrapUsersFromYaml(stores.users, "/nonexistent/users.yaml", 0),
     ).toBe(0);
+  });
+});
+
+describe("runShareCommand", () => {
+  let stores: Stores;
+
+  const owner = {
+    ownerId: "owner-1",
+    subjectId: "sub-1",
+    displayName: "Owner",
+    providerId: "relay",
+    tenantId: "default",
+  };
+
+  const share = {
+    shareId: "share-1",
+    ownerId: "owner-1",
+    sessionId: "s1",
+    sessionTitle: "T",
+    accessMode: "open" as const,
+    sessionMode: "view" as const,
+    policy: "interactive" as const,
+    allowsFork: false,
+    allowedSubjectIds: [],
+    expiresAt: undefined,
+    stopped: false,
+    createdAt: 1_000,
+    accessVersion: 1,
+  };
+
+  beforeEach(() => {
+    stores = openStores(":memory:");
+    stores.owners.upsert(owner);
+    stores.shares.create(share);
+  });
+
+  afterEach(() => {
+    stores.db.close();
+  });
+
+  it("set-policy меняет политику шара", async () => {
+    expect(
+      await runShareCommand("set-policy", ["share-1", "watch-only"], stores),
+    ).toBe(0);
+    expect(stores.shares.get("share-1")?.policy).toBe("watch-only");
+  });
+
+  it("set-policy отвергает неизвестную политику", async () => {
+    expect(
+      await runShareCommand("set-policy", ["share-1", "bogus"], stores),
+    ).toBe(1);
+    expect(stores.shares.get("share-1")?.policy).toBe("interactive");
+  });
+
+  it("set-policy на несуществующем шаре возвращает ошибку", async () => {
+    expect(
+      await runShareCommand("set-policy", ["nope", "watch-only"], stores),
+    ).toBe(1);
+  });
+
+  it("без аргументов возвращает код 2 (usage)", async () => {
+    expect(await runShareCommand("set-policy", [], stores)).toBe(2);
   });
 });

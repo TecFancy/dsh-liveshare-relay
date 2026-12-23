@@ -8,7 +8,13 @@
 
 import { hashPassword } from "../auth/users.js";
 import { isUserRole, type UserRole } from "../auth/roles.js";
-import type { AuditStore, StoredUser, UserStore } from "../store/index.js";
+import type {
+  AuditStore,
+  ShareStore,
+  StoredUser,
+  UserStore,
+} from "../store/index.js";
+import { parseSharePolicy } from "../viewer/policy.js";
 
 /** Код ошибки админ-операции. */
 export type AdminErrorCode =
@@ -18,7 +24,9 @@ export type AdminErrorCode =
   | "user-exists"
   | "user-not-found"
   | "last-owner"
-  | "last-admin";
+  | "last-admin"
+  | "share-not-found"
+  | "invalid-policy";
 
 /** Результат админ-операции. */
 export type AdminOutcome<T> =
@@ -28,6 +36,7 @@ export type AdminOutcome<T> =
 /** Зависимости сервиса. */
 export interface AdminServiceDeps {
   readonly users: UserStore;
+  readonly shares: ShareStore;
   readonly audit: AuditStore;
   readonly now: () => number;
 }
@@ -173,6 +182,35 @@ export class AdminService {
     this.deps.users.setRoles(userId, roles, this.deps.now());
     const updated = this.deps.users.get(userId);
     return updated === undefined ? err("user-not-found") : ok(updated);
+  }
+
+  /**
+   * Сменить политику шара (админ-fallback, когда owner политику не передал).
+   *
+   * Валидация значения и запись в аудит живут здесь, чтобы CLI и админ-API
+   * вели себя одинаково.
+   * @param shareId - 分享 id.
+   * @param policyInput - `interactive` или `watch-only`.
+   * @returns Результат операции.
+   */
+  setSharePolicy(
+    shareId: string,
+    policyInput: string,
+  ): AdminOutcome<{ readonly shareId: string; readonly policy: string }> {
+    const policy = parseSharePolicy(policyInput);
+    if (policy === undefined) return err("invalid-policy");
+    if (this.deps.shares.get(shareId) === undefined)
+      return err("share-not-found");
+    this.deps.shares.setPolicy(shareId, policy);
+    this.deps.audit.record({
+      at: this.deps.now(),
+      event: "share.policy.changed",
+      shareId,
+      actorKey: "admin",
+      outcome: "ok",
+      detail: `policy=${policy}`,
+    });
+    return ok({ shareId, policy });
   }
 
   /**

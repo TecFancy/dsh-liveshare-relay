@@ -44,6 +44,7 @@ import {
 } from "./owner/login.js";
 import { handleViewerPage, handleViewerAsset } from "./viewer/page.js";
 import { handleViewerRpc } from "./viewer/rpc.js";
+import { effectiveWatchOnly } from "./viewer/policy.js";
 import { StreamTracker } from "./viewer/streams.js";
 import { AssetCache } from "./viewer/cache.js";
 import { checkAccess, statusForReason } from "./viewer/access.js";
@@ -93,6 +94,8 @@ export interface Relay {
   readonly sessions: SessionService;
   /** 登录限速器；暴露出来是为了让下面的定时清理能 prune 掉过期桶。 */
   readonly limiter: RateLimiter;
+  /** 限速器 отклонённых watch-only кадров; тоже чистится по таймеру. */
+  readonly denyLimiter: RateLimiter;
   readonly authService: OwnerAuthService;
   readonly tunnel: TunnelManager;
   readonly streams: StreamTracker;
@@ -155,6 +158,12 @@ export function createRelay(config: RelayConfig): Relay {
     config.loginMaxAttempts,
     config.loginWindowMs,
   );
+  // Лимит на флуд отклонёнными кадрами: watch-only зритель не должен заливать релей
+  // бесконечными отказами. Отдельный от логин-лимитера бакет.
+  const denyLimiter = new RateLimiter(
+    config.deniedFrameMaxAttempts,
+    config.deniedFrameWindowMs,
+  );
   const tunnel = new TunnelManager();
   const streams = new StreamTracker(
     config.streamIdleTtlMs,
@@ -206,6 +215,7 @@ export function createRelay(config: RelayConfig): Relay {
 
   const adminService = new AdminService({
     users: stores.users,
+    shares: stores.shares,
     audit: stores.audit,
     now,
   });
@@ -317,6 +327,7 @@ export function createRelay(config: RelayConfig): Relay {
           sessionTitle: registration.sessionTitle,
           accessMode: registration.accessMode,
           sessionMode: registration.sessionMode,
+          policy: registration.policy,
           allowsFork: registration.allowsFork,
           allowedSubjectIds: registration.allowedSubjectIds,
           expiresAt:
@@ -355,11 +366,19 @@ export function createRelay(config: RelayConfig): Relay {
     if (path === "/__liveshare/health" || path === "/health") {
       // release_id 是 DSH viewer 页面读取的构建标识（reader 会显示 relay 版本）；
       // 读 package.json 的 version，部署目录和源码树里都成立。
+      // database 是探针：DB 不可用时 /health 仍然 200，但字段会如实报告。
+      let database = "ok";
+      try {
+        stores.db.prepare("SELECT 1").get();
+      } catch {
+        database = "error";
+      }
       sendJson(res, 200, {
         ok: true,
         version: RELEASE_ID,
         protocolVersion: 1,
         release_id: RELEASE_ID,
+        database,
       });
       return;
     }
@@ -537,21 +556,32 @@ export function createRelay(config: RelayConfig): Relay {
         return true;
       }
       const shareId = url.searchParams.get("shareId") ?? "";
-      const actor = viewerActorOf(req);
-      if (actor === undefined) {
+      const principal = viewerPrincipalOf(req);
+      if (principal === undefined) {
         sendJson(res, 401, { error: "sign-in-expired" });
         return true;
       }
+      const actor = principal.actor;
       const access = checkAccess(stores.shares.get(shareId), actor, now());
       if (!access.ok) {
         sendJson(res, statusForReason(access.reason), { error: access.reason });
         return true;
       }
+      // Политика применяется на релее: шар в watch-only ИЛИ пользователь без
+      // canInteract (роль watch-only/banned) → интерактивные каналы дропаются.
+      // Читаем на каждый запрос, поэтому смена политики на лету не рвёт соединение.
+      const watchOnly = effectiveWatchOnly(
+        access.share.policy,
+        users.capabilitiesOf(principal.userId).canInteract,
+      );
       await handleViewerRpc(req, res, shareId, actor, {
         tunnel,
         maxBodyBytes: config.maxRequestBodyBytes,
         streams,
         now,
+        watchOnly,
+        audit: stores.audit,
+        denyLimiter,
       });
       return true;
     }
@@ -674,6 +704,7 @@ export function createRelay(config: RelayConfig): Relay {
     logger,
     sessions,
     limiter: loginLimiter,
+    denyLimiter,
     authService,
     tunnel,
     streams,
@@ -763,6 +794,7 @@ export async function main(): Promise<void> {
     const now = Date.now();
     relay.sessions.prune(now);
     relay.limiter.prune(now);
+    relay.denyLimiter.prune(now);
     relay.authService.prune(now);
     relay.stores.sessions.prune(now);
     relay.stores.audit.prune(now - 90 * 24 * 3600_000);

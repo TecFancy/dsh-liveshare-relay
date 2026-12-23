@@ -28,6 +28,7 @@ describe("AdminService", () => {
     stores = openStores(":memory:");
     service = new AdminService({
       users: stores.users,
+      shares: stores.shares,
       audit: stores.audit,
       now: () => 1000,
     });
@@ -298,5 +299,67 @@ describe("admin HTTP API без токена", () => {
       await running.relay.close();
       rmSync(running.dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("AdminService.setSharePolicy", () => {
+  let stores: Stores;
+  let service: AdminService;
+
+  beforeEach(() => {
+    stores = openStores(":memory:");
+    service = new AdminService({
+      users: stores.users,
+      shares: stores.shares,
+      audit: stores.audit,
+      now: () => 1000,
+    });
+    stores.owners.upsert({
+      ownerId: "owner-1",
+      subjectId: "sub-1",
+      displayName: "Owner",
+      providerId: "relay",
+      tenantId: "default",
+    });
+    stores.shares.create({
+      shareId: "share-1",
+      ownerId: "owner-1",
+      sessionId: "s1",
+      sessionTitle: "T",
+      accessMode: "open",
+      sessionMode: "view",
+      policy: "interactive",
+      allowsFork: false,
+      allowedSubjectIds: [],
+      expiresAt: undefined,
+      stopped: false,
+      createdAt: 1_000,
+      accessVersion: 1,
+    });
+  });
+
+  afterEach(() => {
+    stores.db.close();
+  });
+
+  it("меняет политику и пишет аудит", () => {
+    const outcome = service.setSharePolicy("share-1", "watch-only");
+    expect(outcome.ok).toBe(true);
+    expect(stores.shares.get("share-1")?.policy).toBe("watch-only");
+    const events = stores.audit.listByShare("share-1");
+    expect(
+      events.some((event) => event["event"] === "share.policy.changed"),
+    ).toBe(true);
+  });
+
+  it("отвергает неизвестную политику", () => {
+    const outcome = service.setSharePolicy("share-1", "bogus");
+    expect(outcome.ok).toBe(false);
+    expect(stores.shares.get("share-1")?.policy).toBe("interactive");
+  });
+
+  it("отвергает несуществующий шар", () => {
+    const outcome = service.setSharePolicy("nope", "watch-only");
+    expect(outcome.ok).toBe(false);
   });
 });
