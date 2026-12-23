@@ -5,6 +5,8 @@
  * 第三方 relay 的教训是默认 `accessMode: 'open'` 且无认证，这里不允许重蹈。
  */
 
+import type { LogConfig, LogFormat, LogLevel } from "../log/index.js";
+
 /** 一个 Relay 实例的完整配置。 */
 export interface RelayConfig {
   /** 监听地址，默认只绑回环。 */
@@ -45,6 +47,14 @@ export interface RelayConfig {
   readonly loginWindowMs: number;
   /** 是否信任反向代理的 X-Forwarded-For。 */
   readonly trustProxy: boolean;
+  /** Логирование (по умолчанию выключено). */
+  readonly log: LogConfig;
+  /** Специальный admin-токен; пустая строка — админ-API выключен. */
+  readonly adminToken: string;
+  /** Ограничить админ-API loopback-адресами. */
+  readonly adminLocalhostOnly: boolean;
+  /** Включённые провайдеры аутентификации (порядок = приоритет). */
+  readonly authProviders: readonly string[];
 }
 
 /** owner 侧流空闲 TTL 的硬上限：超过它 owner 会先回收流。 */
@@ -69,6 +79,14 @@ const DEFAULTS = {
   loginMaxAttempts: 10,
   loginWindowMs: 15 * 60_000,
   trustProxy: false,
+  logEnabled: false,
+  logLevel: "info" as LogLevel,
+  logFormat: "json" as LogFormat,
+  logDestination: "stderr",
+  logIncludeMeta: true,
+  adminToken: "",
+  adminLocalhostOnly: true,
+  authProviders: "local-password",
 } as const;
 
 /** 配置错误：启动时立即失败，不带病运行。 */
@@ -122,6 +140,29 @@ function readBool(
   if (raw === "false" || raw === "0") return false;
   throw new ConfigError(
     `${name} must be true/false/1/0, received ${JSON.stringify(raw)}`,
+  );
+}
+
+/**
+ * Прочитать enum-значение из окружения.
+ * @param env - процессное окружение.
+ * @param name - имя переменной.
+ * @param fallback - значение по умолчанию.
+ * @param allowed - допустимые значения.
+ * @returns проверенное значение.
+ * @throws {ConfigError} значение вне допустимого набора.
+ */
+function readEnum<T extends string>(
+  env: NodeJS.ProcessEnv,
+  name: string,
+  fallback: T,
+  allowed: readonly T[],
+): T {
+  const raw = env[name];
+  if (raw === undefined || raw === "") return fallback;
+  if ((allowed as readonly string[]).includes(raw)) return raw as T;
+  throw new ConfigError(
+    `${name} must be one of ${allowed.join(", ")}, received ${JSON.stringify(raw)}`,
   );
 }
 
@@ -288,5 +329,39 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RelayConfig {
       24 * 3600_000,
     ),
     trustProxy: readBool(env, "RELAY_TRUST_PROXY", DEFAULTS.trustProxy),
+    log: {
+      enabled: readBool(env, "RELAY_LOG_ENABLED", DEFAULTS.logEnabled),
+      level: readEnum(env, "RELAY_LOG_LEVEL", DEFAULTS.logLevel, [
+        "error",
+        "warn",
+        "info",
+        "debug",
+        "trace",
+      ]),
+      format: readEnum(env, "RELAY_LOG_FORMAT", DEFAULTS.logFormat, [
+        "json",
+        "text",
+      ]),
+      destination: readString(env, "RELAY_LOG_DEST", DEFAULTS.logDestination),
+      includeMeta: readBool(
+        env,
+        "RELAY_LOG_INCLUDE_META",
+        DEFAULTS.logIncludeMeta,
+      ),
+    },
+    adminToken: readString(env, "RELAY_ADMIN_TOKEN", DEFAULTS.adminToken),
+    adminLocalhostOnly: readBool(
+      env,
+      "RELAY_ADMIN_LOCALHOST_ONLY",
+      DEFAULTS.adminLocalhostOnly,
+    ),
+    authProviders: readString(
+      env,
+      "RELAY_AUTH_PROVIDERS",
+      DEFAULTS.authProviders,
+    )
+      .split(",")
+      .map((value) => value.trim())
+      .filter((value) => value !== ""),
   };
 }

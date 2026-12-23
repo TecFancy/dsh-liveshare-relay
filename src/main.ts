@@ -2,32 +2,63 @@
  * Relay 主入口：组装配置、存储、认证、隧道，启动 HTTP + WebSocket 服务。
  */
 
-import { createServer, type Server } from 'node:http';
-import { readFileSync, realpathSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
-import { WebSocketServer, type WebSocket } from 'ws';
-import { loadConfig, ConfigError, type RelayConfig } from './config/index.js';
-import { openStores, hashToken, type Stores } from './store/index.js';
-import { loadUsers, UserDirectory, UsersFileError } from './auth/users.js';
-import { SessionService } from './auth/session.js';
-import { RateLimiter } from './auth/rate-limit.js';
-import { sendJson, sendText, requestUrl, isSecureRequest } from './http/index.js';
-import { OwnerAuthService } from './owner/auth-code.js';
-import { authenticateCredential } from './auth/credential.js';
-import { TunnelManager } from './owner/tunnel.js';
-import { parseRegistration, RegistrationRejected } from './owner/registration.js';
-import { routeOwnerEndpoint, type OwnerEndpointDeps } from './owner/endpoints.js';
-import { currentOwnerId, ensureOwnerRecord, handleLoginPage, handleLoginSubmit, handleLogout, type LoginDeps } from './owner/login.js';
-import { handleViewerPage, handleViewerAsset } from './viewer/page.js';
-import { handleViewerRpc } from './viewer/rpc.js';
-import { StreamTracker } from './viewer/streams.js';
-import { AssetCache } from './viewer/cache.js';
-import { checkAccess, statusForReason } from './viewer/access.js';
-import { handleViewerContext, type ViewerPrincipal } from './viewer/context.js';
-import { handleShareDirectory, redirectToViewerLogin } from './viewer/directory.js';
-import { handleViewerLoginPage, handleViewerLoginSubmit, type ViewerLoginDeps } from './viewer/login.js';
-import { safeReturnTo } from './auth/redirect.js';
-import { COOKIE_NAMES, buildSetCookie, readCookie } from './auth/session.js';
+import { createServer, type Server } from "node:http";
+import { readFileSync, realpathSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+import { WebSocketServer, type WebSocket } from "ws";
+import { loadConfig, ConfigError, type RelayConfig } from "./config/index.js";
+import { openStores, hashToken, type Stores } from "./store/index.js";
+import { UserDirectory, UsersFileError } from "./auth/users.js";
+import { bootstrapUsersFromYaml } from "./auth/import.js";
+import { buildAuthRegistry } from "./auth/providers/index.js";
+import type { AuthRegistry } from "./auth/providers/registry.js";
+import { createLogger, type Logger } from "./log/index.js";
+import { AdminService } from "./admin/service.js";
+import { routeAdmin, type AdminDeps } from "./admin/endpoints.js";
+import { SessionService } from "./auth/session.js";
+import { RateLimiter } from "./auth/rate-limit.js";
+import {
+  sendJson,
+  sendText,
+  requestUrl,
+  isSecureRequest,
+} from "./http/index.js";
+import { OwnerAuthService } from "./owner/auth-code.js";
+import { authenticateCredential } from "./auth/credential.js";
+import { TunnelManager } from "./owner/tunnel.js";
+import {
+  parseRegistration,
+  RegistrationRejected,
+} from "./owner/registration.js";
+import {
+  routeOwnerEndpoint,
+  type OwnerEndpointDeps,
+} from "./owner/endpoints.js";
+import {
+  currentOwnerId,
+  ensureOwnerRecord,
+  handleLoginPage,
+  handleLoginSubmit,
+  handleLogout,
+  type LoginDeps,
+} from "./owner/login.js";
+import { handleViewerPage, handleViewerAsset } from "./viewer/page.js";
+import { handleViewerRpc } from "./viewer/rpc.js";
+import { StreamTracker } from "./viewer/streams.js";
+import { AssetCache } from "./viewer/cache.js";
+import { checkAccess, statusForReason } from "./viewer/access.js";
+import { handleViewerContext, type ViewerPrincipal } from "./viewer/context.js";
+import {
+  handleShareDirectory,
+  redirectToViewerLogin,
+} from "./viewer/directory.js";
+import {
+  handleViewerLoginPage,
+  handleViewerLoginSubmit,
+  type ViewerLoginDeps,
+} from "./viewer/login.js";
+import { safeReturnTo } from "./auth/redirect.js";
+import { COOKIE_NAMES, buildSetCookie, readCookie } from "./auth/session.js";
 
 /**
  * relay 构建标识（`/health` 的 `release_id`）。
@@ -36,17 +67,20 @@ import { COOKIE_NAMES, buildSetCookie, readCookie } from './auth/session.js';
  * （源码树和部署目录都成立），读不到就退回 0.0.0——它只用于展示，不影响运行。
  */
 const RELEASE_ID: string = (() => {
-  const override = process.env['RELAY_RELEASE_ID'];
-  if (override !== undefined && override !== '') return override;
+  const override = process.env["RELAY_RELEASE_ID"];
+  if (override !== undefined && override !== "") return override;
   try {
-    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
+    const pkg = JSON.parse(
+      readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+    ) as {
       version?: unknown;
     };
-    if (typeof pkg.version === 'string' && pkg.version !== '') return pkg.version;
+    if (typeof pkg.version === "string" && pkg.version !== "")
+      return pkg.version;
   } catch {
     // package.json 不在预期位置也照常启动
   }
-  return '0.0.0';
+  return "0.0.0";
 })();
 
 /** 运行中的 Relay 实例。 */
@@ -54,6 +88,8 @@ export interface Relay {
   readonly config: RelayConfig;
   readonly stores: Stores;
   readonly users: UserDirectory;
+  readonly auth: AuthRegistry;
+  readonly logger: Logger;
   readonly sessions: SessionService;
   /** 登录限速器；暴露出来是为了让下面的定时清理能 prune 掉过期桶。 */
   readonly limiter: RateLimiter;
@@ -73,7 +109,7 @@ export interface Relay {
  * 它只是「这一页是哪个分享」的提示：ACL 仍按 viewer session 逐请求校验，伪造它只能读到
  * 本来就有权访问的分享。
  */
-const VIEWER_SHARE_COOKIE = 'relay_viewer_share';
+const VIEWER_SHARE_COOKIE = "relay_viewer_share";
 
 /**
  * 从查询串里摘掉 relay 自己的 `shareId` 参数，其余字节原样保留。
@@ -84,10 +120,10 @@ const VIEWER_SHARE_COOKIE = 'relay_viewer_share';
  * @returns 去掉 `shareId` 后的查询串，没有剩余参数时为空串。
  */
 function stripShareParam(search: string): string {
-  if (search === '') return '';
-  const body = search.startsWith('?') ? search.slice(1) : search;
-  const kept = body.split('&').filter((pair) => !pair.startsWith('shareId='));
-  return kept.length === 0 ? '' : `?${kept.join('&')}`;
+  if (search === "") return "";
+  const body = search.startsWith("?") ? search.slice(1) : search;
+  const kept = body.split("&").filter((pair) => !pair.startsWith("shareId="));
+  return kept.length === 0 ? "" : `?${kept.join("&")}`;
 }
 
 /**
@@ -99,7 +135,7 @@ function stripShareParam(search: string): string {
  * @returns 转发给 owner 的路径。
  */
 function viewerAssetPath(url: URL): string {
-  return url.pathname.replace(/^\/+/, '') + stripShareParam(url.search);
+  return url.pathname.replace(/^\/+/, "") + stripShareParam(url.search);
 }
 
 /**
@@ -108,13 +144,27 @@ function viewerAssetPath(url: URL): string {
  * @returns Relay 实例。
  */
 export function createRelay(config: RelayConfig): Relay {
-  const users = new UserDirectory(loadUsers(config.usersFile));
   const stores = openStores(config.databasePath);
+  // Первый запуск: переносим пользователей из users.yaml в SQLite (идемпотентно).
+  bootstrapUsersFromYaml(stores.users, config.usersFile, Date.now());
+  const users = new UserDirectory(stores.users);
+  const auth = buildAuthRegistry(users, config.authProviders);
+  const logger = createLogger(config.log);
   const sessions = new SessionService(stores.sessions, config.sessionTtlMs);
-  const loginLimiter = new RateLimiter(config.loginMaxAttempts, config.loginWindowMs);
+  const loginLimiter = new RateLimiter(
+    config.loginMaxAttempts,
+    config.loginWindowMs,
+  );
   const tunnel = new TunnelManager();
-  const streams = new StreamTracker(config.streamIdleTtlMs, config.maxStreamsPerViewer, config.maxStreamsPerShare);
-  const assetCache = new AssetCache(config.assetCacheMaxBytes, config.assetCacheEntryMaxBytes);
+  const streams = new StreamTracker(
+    config.streamIdleTtlMs,
+    config.maxStreamsPerViewer,
+    config.maxStreamsPerShare,
+  );
+  const assetCache = new AssetCache(
+    config.assetCacheMaxBytes,
+    config.assetCacheEntryMaxBytes,
+  );
   const authService = new OwnerAuthService(
     stores.authCodes,
     stores.owners,
@@ -127,6 +177,7 @@ export function createRelay(config: RelayConfig): Relay {
 
   const loginDeps: LoginDeps = {
     users,
+    auth,
     sessions,
     limiter: loginLimiter,
     trustProxy: config.trustProxy,
@@ -136,6 +187,7 @@ export function createRelay(config: RelayConfig): Relay {
 
   const viewerLoginDeps: ViewerLoginDeps = {
     users,
+    auth,
     sessions,
     limiter: loginLimiter,
     trustProxy: config.trustProxy,
@@ -152,6 +204,22 @@ export function createRelay(config: RelayConfig): Relay {
     now,
   };
 
+  const adminService = new AdminService({
+    users: stores.users,
+    audit: stores.audit,
+    now,
+  });
+  const adminDeps: AdminDeps = {
+    service: adminService,
+    audit: stores.audit,
+    limiter: loginLimiter,
+    token: config.adminToken,
+    localhostOnly: config.adminLocalhostOnly,
+    trustProxy: config.trustProxy,
+    maxBodyBytes: config.maxRequestBodyBytes,
+    now,
+  };
+
   const server = createServer((req, res) => {
     void handleRequest(req, res).catch((error: unknown) => {
       if (res.headersSent) {
@@ -163,13 +231,16 @@ export function createRelay(config: RelayConfig): Relay {
     });
   });
 
-  const wss = new WebSocketServer({ noServer: true, maxPayload: config.maxWebSocketPayloadBytes });
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: config.maxWebSocketPayloadBytes,
+  });
 
-  server.on('upgrade', (req, socket, head) => {
+  server.on("upgrade", (req, socket, head) => {
     const url = requestUrl(req);
-    if (url.pathname !== '/__tunnel_gateway__') {
+    if (url.pathname !== "/__tunnel_gateway__") {
       // 拒绝必须在 101 之前用 HTTP 状态码给出，否则 owner 会无限重连
-      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
       socket.destroy();
       return;
     }
@@ -179,7 +250,8 @@ export function createRelay(config: RelayConfig): Relay {
       registration = parseRegistration(url);
     } catch (error) {
       const status = error instanceof RegistrationRejected ? error.status : 400;
-      const message = error instanceof Error ? error.message : 'bad registration';
+      const message =
+        error instanceof Error ? error.message : "bad registration";
       socket.write(
         `HTTP/1.1 ${String(status)} ${statusText(status)}\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: ${String(Buffer.byteLength(message))}\r\n\r\n${message}`,
       );
@@ -188,30 +260,43 @@ export function createRelay(config: RelayConfig): Relay {
     }
 
     // 认证：Bearer gateway token 必须存在
-    const authHeader = req.headers['authorization'];
+    const authHeader = req.headers["authorization"];
     const authValue = Array.isArray(authHeader) ? authHeader[0] : authHeader;
-    const tokenMatch = authValue === undefined ? null : /^Bearer (.+)$/u.exec(authValue.trim());
-    const gatewayToken = tokenMatch?.[1] ?? '';
-    if (gatewayToken === '') {
-      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+    const tokenMatch =
+      authValue === undefined ? null : /^Bearer (.+)$/u.exec(authValue.trim());
+    const gatewayToken = tokenMatch?.[1] ?? "";
+    if (gatewayToken === "") {
+      socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
       socket.destroy();
       return;
     }
 
     // owner credential 必须有效——否则任何人都能用任意 Bearer 注册隧道
-    const credentialHeader = req.headers['x-liveshare-owner-credential'];
-    const credential = (Array.isArray(credentialHeader) ? credentialHeader[0] : credentialHeader) ?? '';
-    const authResult = authenticateCredential(credential, config.signingSecret, stores.owners, hashToken, now());
+    const credentialHeader = req.headers["x-liveshare-owner-credential"];
+    const credential =
+      (Array.isArray(credentialHeader)
+        ? credentialHeader[0]
+        : credentialHeader) ?? "";
+    const authResult = authenticateCredential(
+      credential,
+      config.signingSecret,
+      stores.owners,
+      hashToken,
+      now(),
+    );
     if (!authResult.ok) {
-      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
       socket.destroy();
       return;
     }
 
     // 分享归属校验：这个 owner 必须拥有该分享
     const existingShare = stores.shares.get(registration.shareId);
-    if (existingShare !== undefined && existingShare.ownerId !== authResult.ownerId) {
-      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+    if (
+      existingShare !== undefined &&
+      existingShare.ownerId !== authResult.ownerId
+    ) {
+      socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
       socket.destroy();
       return;
     }
@@ -234,7 +319,10 @@ export function createRelay(config: RelayConfig): Relay {
           sessionMode: registration.sessionMode,
           allowsFork: registration.allowsFork,
           allowedSubjectIds: registration.allowedSubjectIds,
-          expiresAt: registration.expiresAt === undefined ? undefined : Date.parse(registration.expiresAt),
+          expiresAt:
+            registration.expiresAt === undefined
+              ? undefined
+              : Date.parse(registration.expiresAt),
           stopped: currentShare?.stopped ?? false,
           createdAt: currentShare?.createdAt ?? now(),
           accessVersion: 1,
@@ -247,74 +335,92 @@ export function createRelay(config: RelayConfig): Relay {
       assetCache.clearShare(registration.shareId);
       stores.audit.record({
         at: now(),
-        event: 'owner.registered',
+        event: "owner.registered",
         shareId: registration.shareId,
         ownerId: authResult.ownerId,
-        outcome: 'ok',
+        outcome: "ok",
         detail: `session=${registration.sessionId}`,
       });
     });
   });
 
   async function handleRequest(
-    req: import('node:http').IncomingMessage,
-    res: import('node:http').ServerResponse,
+    req: import("node:http").IncomingMessage,
+    res: import("node:http").ServerResponse,
   ): Promise<void> {
     const url = requestUrl(req);
     const path = url.pathname;
 
     // 健康检查：不需要认证
-    if (path === '/__liveshare/health' || path === '/health') {
+    if (path === "/__liveshare/health" || path === "/health") {
       // release_id 是 DSH viewer 页面读取的构建标识（reader 会显示 relay 版本）；
       // 读 package.json 的 version，部署目录和源码树里都成立。
-      sendJson(res, 200, { ok: true, version: RELEASE_ID, protocolVersion: 1, release_id: RELEASE_ID });
+      sendJson(res, 200, {
+        ok: true,
+        version: RELEASE_ID,
+        protocolVersion: 1,
+        release_id: RELEASE_ID,
+      });
       return;
     }
 
+    // админ-контур: отдельная аутентификация по специальному токену
+    if (await routeAdmin(req, res, url, adminDeps)) return;
+
     // owner 登录
-    if (path === '/__liveshare/owner-login') {
-      if (req.method === 'GET') {
+    if (path === "/__liveshare/owner-login") {
+      if (req.method === "GET") {
         handleLoginPage(req, res, url, loginDeps);
         return;
       }
-      if (req.method === 'POST') {
-        await handleLoginSubmit(req, res, loginDeps, config.maxRequestBodyBytes);
+      if (req.method === "POST") {
+        await handleLoginSubmit(
+          req,
+          res,
+          loginDeps,
+          config.maxRequestBodyBytes,
+        );
         return;
       }
-      sendText(res, 405, 'method not allowed');
+      sendText(res, 405, "method not allowed");
       return;
     }
-    if (path === '/__liveshare/owner-logout' && req.method === 'POST') {
+    if (path === "/__liveshare/owner-logout" && req.method === "POST") {
       handleLogout(req, res, loginDeps);
       return;
     }
 
     // viewer 登录
-    if (path === '/__liveshare/viewer-login') {
-      if (req.method === 'GET') {
+    if (path === "/__liveshare/viewer-login") {
+      if (req.method === "GET") {
         handleViewerLoginPage(req, res, url, viewerLoginDeps);
         return;
       }
-      if (req.method === 'POST') {
-        await handleViewerLoginSubmit(req, res, viewerLoginDeps, config.maxRequestBodyBytes);
+      if (req.method === "POST") {
+        await handleViewerLoginSubmit(
+          req,
+          res,
+          viewerLoginDeps,
+          config.maxRequestBodyBytes,
+        );
         return;
       }
-      sendText(res, 405, 'method not allowed');
+      sendText(res, 405, "method not allowed");
       return;
     }
 
     // DSH viewer 客户端的「重新登录」入口。
     // 客户端只知道 `/__liveshare/auth/start`（viewer-session-plugin.ts 拼出的地址），
     // relay 的登录页在 `/__liveshare/viewer-login`；这里只做一次带 returnTo 的跳转。
-    if (path === '/__liveshare/auth/start') {
-      if (req.method !== 'GET') {
-        sendText(res, 405, 'method not allowed');
+    if (path === "/__liveshare/auth/start") {
+      if (req.method !== "GET") {
+        sendText(res, 405, "method not allowed");
         return;
       }
-      const returnTo = safeReturnTo(url.searchParams.get('returnTo') ?? '/');
+      const returnTo = safeReturnTo(url.searchParams.get("returnTo") ?? "/");
       res.writeHead(302, {
         location: `/__liveshare/viewer-login?returnTo=${encodeURIComponent(returnTo)}`,
-        'cache-control': 'no-store',
+        "cache-control": "no-store",
       });
       res.end();
       return;
@@ -324,17 +430,37 @@ export function createRelay(config: RelayConfig): Relay {
     // 先确保 owner 记录存在（授权码和分享的外键目标），再交给端点处理
     const sessionUserId = currentOwnerId(req, loginDeps);
     const sessionOwnerId =
-      sessionUserId === undefined ? undefined : ensureOwnerRecord(sessionUserId, { ...loginDeps, owners: stores.owners });
+      sessionUserId === undefined
+        ? undefined
+        : ensureOwnerRecord(sessionUserId, {
+            ...loginDeps,
+            owners: stores.owners,
+          });
     // CSRF token 从 owner session 取，用于授权表单校验
-    const ownerSessionToken = readCookie(req.headers.cookie, COOKIE_NAMES.owner);
+    const ownerSessionToken = readCookie(
+      req.headers.cookie,
+      COOKIE_NAMES.owner,
+    );
     const ownerSessionRecord =
-      ownerSessionToken === '' ? undefined : sessions.verify(ownerSessionToken, 'owner', now());
-    if (await routeOwnerEndpoint(req, res, url, ownerDeps, sessionOwnerId, ownerSessionRecord?.csrfToken)) return;
+      ownerSessionToken === ""
+        ? undefined
+        : sessions.verify(ownerSessionToken, "owner", now());
+    if (
+      await routeOwnerEndpoint(
+        req,
+        res,
+        url,
+        ownerDeps,
+        sessionOwnerId,
+        ownerSessionRecord?.csrfToken,
+      )
+    )
+      return;
 
     // viewer 路由
     if (await routeViewer(req, res, url)) return;
 
-    sendText(res, 404, 'not found');
+    sendText(res, 404, "not found");
   }
 
   /**
@@ -343,8 +469,8 @@ export function createRelay(config: RelayConfig): Relay {
    * 每个请求都重新检查 session 和 ACL，不缓存——owner 撤销访客后必须立即生效。
    */
   async function routeViewer(
-    req: import('node:http').IncomingMessage,
-    res: import('node:http').ServerResponse,
+    req: import("node:http").IncomingMessage,
+    res: import("node:http").ServerResponse,
     url: URL,
   ): Promise<boolean> {
     const path = url.pathname;
@@ -352,29 +478,37 @@ export function createRelay(config: RelayConfig): Relay {
     // 分享目录：`/` 且不带 shareId 时展示当前账号自己的分享。
     // DSH viewer 的「回到分享列表」和品牌链接都指向它；不能落到页面绑定 cookie 的
     // 分支，否则会绕回同一个分享。必须在 cookie 兜底之前处理。
-    if ((path === '/' || path === '/index.html') && (url.searchParams.get('shareId') ?? '') === '') {
+    if (
+      (path === "/" || path === "/index.html") &&
+      (url.searchParams.get("shareId") ?? "") === ""
+    ) {
       const principal = viewerPrincipalOf(req);
       if (principal === undefined) {
         redirectToViewerLogin(res);
         return true;
       }
-      handleShareDirectory(req, res, { ownerId: principal.userId, displayName: principal.displayName }, {
-        sharesOf: (ownerId) => stores.shares.listByOwner(ownerId),
-        onlineOf: (id) => tunnel.registrationOf(id) !== undefined,
-        now,
-      });
+      handleShareDirectory(
+        req,
+        res,
+        { ownerId: principal.userId, displayName: principal.displayName },
+        {
+          sharesOf: (ownerId) => stores.shares.listByOwner(ownerId),
+          onlineOf: (id) => tunnel.registrationOf(id) !== undefined,
+          now,
+        },
+      );
       return true;
     }
 
     // viewer 上下文：页面状态（mode、原因、分享者/读者身份）的唯一来源。
     // 必须排在页面/资源兜底之前，否则会被当成一个不存在的前端资源答 404，
     // 而 DSH 客户端把 404 显示成「链接无效」。
-    if (path === '/__liveshare/context') {
+    if (path === "/__liveshare/context") {
       const principal = viewerPrincipalOf(req);
       if (principal === undefined) {
         // 401 而不是 302：客户端 fetch 会跟随 302，跟随后的登录页 HTML 解析失败，
         // 会被它判成「服务不可用」而不是「需要重新登录」。
-        sendJson(res, 401, { error: 'sign-in-expired' });
+        sendJson(res, 401, { error: "sign-in-expired" });
         return true;
       }
       handleViewerContext(req, res, url, principal, {
@@ -386,7 +520,10 @@ export function createRelay(config: RelayConfig): Relay {
           const registration = tunnel.registrationOf(id);
           return registration === undefined
             ? undefined
-            : { ownerDisplayName: registration.ownerDisplayName, dshVersion: registration.dshVersion };
+            : {
+                ownerDisplayName: registration.ownerDisplayName,
+                dshVersion: registration.dshVersion,
+              };
         },
         now,
       });
@@ -394,15 +531,15 @@ export function createRelay(config: RelayConfig): Relay {
     }
 
     // 访客 RPC
-    if (path === '/__share/rpc') {
-      if (req.method !== 'POST') {
-        sendText(res, 405, 'method not allowed');
+    if (path === "/__share/rpc") {
+      if (req.method !== "POST") {
+        sendText(res, 405, "method not allowed");
         return true;
       }
-      const shareId = url.searchParams.get('shareId') ?? '';
+      const shareId = url.searchParams.get("shareId") ?? "";
       const actor = viewerActorOf(req);
       if (actor === undefined) {
-        sendJson(res, 401, { error: 'sign-in-expired' });
+        sendJson(res, 401, { error: "sign-in-expired" });
         return true;
       }
       const access = checkAccess(stores.shares.get(shareId), actor, now());
@@ -420,17 +557,25 @@ export function createRelay(config: RelayConfig): Relay {
     }
 
     // 访客页面与资源
-    const queryShareId = url.searchParams.get('shareId') ?? '';
+    const queryShareId = url.searchParams.get("shareId") ?? "";
     // 子资源请求不带 shareId：用页面加载时绑定的 cookie 解析。页面本身的请求总带
     // shareId，会刷新这枚 cookie。
-    const shareId = queryShareId === '' ? readCookie(req.headers.cookie, VIEWER_SHARE_COOKIE) : queryShareId;
-    if (shareId === '') return false;
+    const shareId =
+      queryShareId === ""
+        ? readCookie(req.headers.cookie, VIEWER_SHARE_COOKIE)
+        : queryShareId;
+    if (shareId === "") return false;
 
     const actor = viewerActorOf(req);
     if (actor === undefined) {
       // 未登录：跳转到登录页
-      const returnTo = encodeURIComponent(`${path}?shareId=${encodeURIComponent(shareId)}`);
-      res.writeHead(302, { location: `/__liveshare/viewer-login?returnTo=${returnTo}`, 'cache-control': 'no-store' });
+      const returnTo = encodeURIComponent(
+        `${path}?shareId=${encodeURIComponent(shareId)}`,
+      );
+      res.writeHead(302, {
+        location: `/__liveshare/viewer-login?returnTo=${returnTo}`,
+        "cache-control": "no-store",
+      });
       res.end();
       return true;
     }
@@ -441,14 +586,20 @@ export function createRelay(config: RelayConfig): Relay {
       return true;
     }
 
-    const pageDeps = { tunnel, basePath: '', readTimeoutMs: 25_000, cache: assetCache, now };
+    const pageDeps = {
+      tunnel,
+      basePath: "",
+      readTimeoutMs: 25_000,
+      cache: assetCache,
+      now,
+    };
 
-    if (path === '/' || path === '/index.html') {
+    if (path === "/" || path === "/index.html") {
       // 页面里的资源是相对路径，子资源请求不会再带 shareId；把当前分享绑到 cookie 上。
       // 每次页面加载都刷新，浏览器里残留的旧分享会被这一页覆盖。
-      if (queryShareId !== '') {
+      if (queryShareId !== "") {
         res.setHeader(
-          'set-cookie',
+          "set-cookie",
           buildSetCookie(VIEWER_SHARE_COOKIE, queryShareId, {
             maxAgeSeconds: Math.floor(config.sessionTtlMs / 1000),
             secure: isSecureRequest(req, config.trustProxy, config.publicUrl),
@@ -457,13 +608,20 @@ export function createRelay(config: RelayConfig): Relay {
       }
       // sessionId 从 owner 的注册信息取，页面用它打开正确的会话
       const registration = tunnel.registrationOf(shareId);
-      await handleViewerPage(req, res, shareId, registration?.sessionId ?? '', actor, pageDeps);
+      await handleViewerPage(
+        req,
+        res,
+        shareId,
+        registration?.sessionId ?? "",
+        actor,
+        pageDeps,
+      );
       return true;
     }
 
     // 资源路径：pathname + 原查询串（插件 bundle 的模块列表在 query 里），只去掉 relay 自己的 shareId
     const assetPath = viewerAssetPath(url);
-    if (assetPath !== '') {
+    if (assetPath !== "") {
       await handleViewerAsset(req, res, shareId, assetPath, actor, pageDeps);
       return true;
     }
@@ -478,16 +636,20 @@ export function createRelay(config: RelayConfig): Relay {
    * 不参与任何授权判断。
    */
   function viewerPrincipalOf(
-    req: import('node:http').IncomingMessage,
+    req: import("node:http").IncomingMessage,
   ): (ViewerPrincipal & { readonly userId: string }) | undefined {
     const token = readCookie(req.headers.cookie, COOKIE_NAMES.viewer);
-    if (token === '') return undefined;
-    const record = sessions.verify(token, 'viewer', now());
+    if (token === "") return undefined;
+    const record = sessions.verify(token, "viewer", now());
     if (record === undefined) return undefined;
     const user = users.find(record.userId);
     if (user === undefined) return undefined;
     return {
-      actor: { providerId: 'relay', tenantId: 'default', subjectId: user.subjectId },
+      actor: {
+        providerId: "relay",
+        tenantId: "default",
+        subjectId: user.subjectId,
+      },
       displayName: user.displayName,
       userId: user.userId,
     };
@@ -498,7 +660,9 @@ export function createRelay(config: RelayConfig): Relay {
    *
    * actor 由 relay 构造，绝不来自请求体——这是防身份冒用的关键。
    */
-  function viewerActorOf(req: import('node:http').IncomingMessage): { providerId: string; tenantId: string; subjectId: string } | undefined {
+  function viewerActorOf(
+    req: import("node:http").IncomingMessage,
+  ): { providerId: string; tenantId: string; subjectId: string } | undefined {
     return viewerPrincipalOf(req)?.actor;
   }
 
@@ -506,6 +670,8 @@ export function createRelay(config: RelayConfig): Relay {
     config,
     stores,
     users,
+    auth,
+    logger,
     sessions,
     limiter: loginLimiter,
     authService,
@@ -514,9 +680,9 @@ export function createRelay(config: RelayConfig): Relay {
     server,
     listen() {
       return new Promise((resolve, reject) => {
-        server.once('error', reject);
+        server.once("error", reject);
         server.listen(config.port, config.host, () => {
-          server.removeListener('error', reject);
+          server.removeListener("error", reject);
           resolve({ host: config.host, port: config.port });
         });
       });
@@ -538,17 +704,17 @@ export function createRelay(config: RelayConfig): Relay {
 function statusText(status: number): string {
   switch (status) {
     case 400:
-      return 'Bad Request';
+      return "Bad Request";
     case 401:
-      return 'Unauthorized';
+      return "Unauthorized";
     case 403:
-      return 'Forbidden';
+      return "Forbidden";
     case 404:
-      return 'Not Found';
+      return "Not Found";
     case 426:
-      return 'Upgrade Required';
+      return "Upgrade Required";
     default:
-      return 'Error';
+      return "Error";
   }
 }
 
@@ -583,10 +749,11 @@ export async function main(): Promise<void> {
   }
 
   const { host, port } = await relay.listen();
-  process.stdout.write(`relay listening on http://${host}:${String(port)}\n`);
-  if (!config.publicUrl.startsWith('https://')) {
-    process.stderr.write(
-      'relay: RELAY_PUBLIC_URL is not https, so session cookies are issued without the Secure flag\n',
+  relay.logger.info("relay.listening", `http://${host}:${String(port)}`);
+  if (!config.publicUrl.startsWith("https://")) {
+    relay.logger.warn(
+      "relay.insecure-cookies",
+      "RELAY_PUBLIC_URL is not https, so session cookies are issued without the Secure flag",
     );
   }
 
@@ -608,8 +775,12 @@ export async function main(): Promise<void> {
       void relay.tunnel
         .forward(
           expired.shareId,
-          { op: 'stream-cancel', id: expired.id },
-          expired.actor ?? { providerId: 'relay', tenantId: 'default', subjectId: 'relay-pruner' },
+          { op: "stream-cancel", id: expired.id },
+          expired.actor ?? {
+            providerId: "relay",
+            tenantId: "default",
+            subjectId: "relay-pruner",
+          },
         )
         .catch(() => {
           // owner 可能已断线；流已经从本地跟踪里移除，不需要重试
@@ -619,17 +790,17 @@ export async function main(): Promise<void> {
   pruneTimer.unref();
 
   const shutdown = (signal: string): void => {
-    process.stdout.write(`relay: received ${signal}, shutting down\n`);
+    relay.logger.info("relay.shutdown", `received ${signal}`);
     clearInterval(pruneTimer);
     void relay.close().then(() => {
       process.exit(0);
     });
   };
-  process.on('SIGTERM', () => {
-    shutdown('SIGTERM');
+  process.on("SIGTERM", () => {
+    shutdown("SIGTERM");
   });
-  process.on('SIGINT', () => {
-    shutdown('SIGINT');
+  process.on("SIGINT", () => {
+    shutdown("SIGINT");
   });
 }
 
@@ -645,7 +816,7 @@ export async function main(): Promise<void> {
  */
 function isEntryPoint(): boolean {
   const entry = process.argv[1];
-  if (entry === undefined || entry === '') return false;
+  if (entry === undefined || entry === "") return false;
   try {
     return pathToFileURL(realpathSync(entry)).href === import.meta.url;
   } catch {

@@ -7,11 +7,17 @@
  * - 外键开启，删除 owner 时级联清理它的分享。
  */
 
-import { DatabaseSync } from 'node:sqlite';
-import { createHash } from 'node:crypto';
+import { DatabaseSync } from "node:sqlite";
+import { createHash } from "node:crypto";
+import {
+  capabilitiesOf,
+  isUserRole,
+  type RoleCapabilities,
+  type UserRole,
+} from "../auth/roles.js";
 
 /** 当前 schema 版本。每次改表结构都要 +1 并加一段 migration。 */
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 /** 一个 owner 的持久化记录。 */
 export interface OwnerRecord {
@@ -36,8 +42,8 @@ export interface ShareRecord {
   readonly ownerId: string;
   readonly sessionId: string;
   readonly sessionTitle: string;
-  readonly accessMode: 'open' | 'selected';
-  readonly sessionMode: 'view' | 'write';
+  readonly accessMode: "open" | "selected";
+  readonly sessionMode: "view" | "write";
   readonly allowsFork: boolean;
   readonly allowedSubjectIds: readonly string[];
   readonly expiresAt: number | undefined;
@@ -55,7 +61,7 @@ export interface ShareRecord {
 export interface SessionRecord {
   readonly sessionHash: string;
   readonly userId: string;
-  readonly scope: 'owner' | 'viewer';
+  readonly scope: "owner" | "viewer";
   readonly csrfToken: string;
   readonly expiresAt: number;
 }
@@ -72,7 +78,7 @@ export interface AuthCodeRecord {
 
 /** 把明文 token 哈希成存储用的键。 */
 export function hashToken(token: string): string {
-  return createHash('sha256').update(token, 'utf8').digest('hex');
+  return createHash("sha256").update(token, "utf8").digest("hex");
 }
 
 /**
@@ -82,27 +88,29 @@ export function hashToken(token: string): string {
  */
 export function openDatabase(path: string): DatabaseSync {
   const db = new DatabaseSync(path);
-  db.exec('PRAGMA journal_mode = WAL');
-  db.exec('PRAGMA foreign_keys = ON');
-  db.exec('PRAGMA busy_timeout = 5000');
+  db.exec("PRAGMA journal_mode = WAL");
+  db.exec("PRAGMA foreign_keys = ON");
+  db.exec("PRAGMA busy_timeout = 5000");
   migrate(db);
   return db;
 }
 
 function migrate(db: DatabaseSync): void {
-  const row = db.prepare('PRAGMA user_version').get() as { user_version: number } | undefined;
+  const row = db.prepare("PRAGMA user_version").get() as
+    | { user_version: number }
+    | undefined;
   const current = row?.user_version ?? 0;
   if (current >= SCHEMA_VERSION) return;
 
   // migration 必须原子：中途失败要整体回滚，否则重启会撞上「表已存在」。
   // SQLite 的 DDL 在事务里是可回滚的，所以用 BEGIN IMMEDIATE 包住。
-  db.exec('BEGIN IMMEDIATE');
+  db.exec("BEGIN IMMEDIATE");
   try {
     applyMigrations(db, current);
     db.exec(`PRAGMA user_version = ${String(SCHEMA_VERSION)}`);
-    db.exec('COMMIT');
+    db.exec("COMMIT");
   } catch (error) {
-    db.exec('ROLLBACK');
+    db.exec("ROLLBACK");
     throw error;
   }
 }
@@ -182,34 +190,65 @@ function applyMigrations(db: DatabaseSync, current: number): void {
       ALTER TABLE shares ADD COLUMN dsh_version TEXT;
     `);
   }
+  if (current < 3) {
+    // v3：пользователи и роли переезжают в SQLite. users.yaml становится источником
+    // импорта/экспорта, а не рабочим хранилищем. password_hash допускает NULL:
+    // у внешних провайдеров (OIDC/WebAuthn) локального пароля может не быть.
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS users (
+        user_id       TEXT PRIMARY KEY,
+        subject_id    TEXT NOT NULL,
+        display_name  TEXT NOT NULL,
+        password_hash TEXT,
+        provider_id   TEXT NOT NULL DEFAULT 'local',
+        tenant_id     TEXT NOT NULL DEFAULT 'default',
+        disabled      INTEGER NOT NULL DEFAULT 0,
+        created_at    INTEGER NOT NULL,
+        updated_at    INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS user_roles (
+        user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        role    TEXT NOT NULL CHECK (role IN ('owner','viewer','watch-only','banned','admin')),
+        PRIMARY KEY (user_id, role)
+      );
+      CREATE INDEX IF NOT EXISTS idx_user_roles_role ON user_roles(role);
+    `);
+  }
 }
 
 /** 空字符串按「没有该值」存 NULL，避免用空串覆盖已持久化的展示事实。 */
 function emptyToNull(value: string | undefined): string | null {
-  return value === undefined || value === '' ? null : value;
+  return value === undefined || value === "" ? null : value;
 }
 
 /** 把数据库行转成 `ShareRecord`。 */
 function toShareRecord(row: Record<string, unknown>): ShareRecord {
   return {
-    shareId: String(row['share_id']),
-    ownerId: String(row['owner_id']),
-    sessionId: String(row['session_id']),
-    sessionTitle: String(row['session_title']),
-    accessMode: row['access_mode'] === 'selected' ? 'selected' : 'open',
-    sessionMode: row['session_mode'] === 'write' ? 'write' : 'view',
-    allowsFork: Number(row['allows_fork']) === 1,
-    allowedSubjectIds: JSON.parse(String(row['allowed_subject_ids'])) as string[],
-    expiresAt: row['expires_at'] === null ? undefined : Number(row['expires_at']),
-    stopped: Number(row['stopped']) === 1,
-    createdAt: Number(row['created_at']),
-    accessVersion: Number(row['access_version']),
-    ownerDisplayName: typeof row['owner_display_name'] === 'string' && row['owner_display_name'] !== ''
-      ? row['owner_display_name']
-      : undefined,
-    dshVersion: typeof row['dsh_version'] === 'string' && row['dsh_version'] !== ''
-      ? row['dsh_version']
-      : undefined,
+    shareId: String(row["share_id"]),
+    ownerId: String(row["owner_id"]),
+    sessionId: String(row["session_id"]),
+    sessionTitle: String(row["session_title"]),
+    accessMode: row["access_mode"] === "selected" ? "selected" : "open",
+    sessionMode: row["session_mode"] === "write" ? "write" : "view",
+    allowsFork: Number(row["allows_fork"]) === 1,
+    allowedSubjectIds: JSON.parse(
+      String(row["allowed_subject_ids"]),
+    ) as string[],
+    expiresAt:
+      row["expires_at"] === null ? undefined : Number(row["expires_at"]),
+    stopped: Number(row["stopped"]) === 1,
+    createdAt: Number(row["created_at"]),
+    accessVersion: Number(row["access_version"]),
+    ownerDisplayName:
+      typeof row["owner_display_name"] === "string" &&
+      row["owner_display_name"] !== ""
+        ? row["owner_display_name"]
+        : undefined,
+    dshVersion:
+      typeof row["dsh_version"] === "string" && row["dsh_version"] !== ""
+        ? row["dsh_version"]
+        : undefined,
   };
 }
 
@@ -228,7 +267,9 @@ export class ShareStore {
     const existing = this.get(record.shareId);
     if (existing !== undefined) {
       if (existing.ownerId !== record.ownerId) {
-        throw new Error(`share ${record.shareId} already belongs to another owner`);
+        throw new Error(
+          `share ${record.shareId} already belongs to another owner`,
+        );
       }
       // 同一 owner 重复创建视为更新（owner 重连场景）。
       this.update(record);
@@ -254,7 +295,7 @@ export class ShareStore {
         record.stopped ? 1 : 0,
         record.createdAt,
         record.accessVersion,
-        emptyToNull(record.ownerDisplayName) ?? '',
+        emptyToNull(record.ownerDisplayName) ?? "",
         emptyToNull(record.dshVersion),
       );
   }
@@ -287,24 +328,27 @@ export class ShareStore {
 
   /** 按 shareId 读取。 */
   get(shareId: string): ShareRecord | undefined {
-    const row = this.db.prepare('SELECT * FROM shares WHERE share_id = ?').get(shareId) as
-      | Record<string, unknown>
-      | undefined;
+    const row = this.db
+      .prepare("SELECT * FROM shares WHERE share_id = ?")
+      .get(shareId) as Record<string, unknown> | undefined;
     return row === undefined ? undefined : toShareRecord(row);
   }
 
   /** 列出某个 owner 的全部分享。 */
   listByOwner(ownerId: string): ShareRecord[] {
-    const rows = this.db.prepare('SELECT * FROM shares WHERE owner_id = ? ORDER BY created_at DESC').all(ownerId) as Record<
-      string,
-      unknown
-    >[];
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM shares WHERE owner_id = ? ORDER BY created_at DESC",
+      )
+      .all(ownerId) as Record<string, unknown>[];
     return rows.map(toShareRecord);
   }
 
   /** 列出全部未停止的分享（启动恢复用）。 */
   listActive(): ShareRecord[] {
-    const rows = this.db.prepare('SELECT * FROM shares WHERE stopped = 0').all() as Record<string, unknown>[];
+    const rows = this.db
+      .prepare("SELECT * FROM shares WHERE stopped = 0")
+      .all() as Record<string, unknown>[];
     return rows.map(toShareRecord);
   }
 
@@ -318,12 +362,16 @@ export class ShareStore {
    * @param now - 当前时间。
    * @returns 认领结果。
    */
-  claim(shareId: string, ownerId: string, now: number): 'claimed' | 'already-owned' | 'owned-by-another' {
-    this.db.exec('BEGIN IMMEDIATE');
+  claim(
+    shareId: string,
+    ownerId: string,
+    now: number,
+  ): "claimed" | "already-owned" | "owned-by-another" {
+    this.db.exec("BEGIN IMMEDIATE");
     try {
-      const row = this.db.prepare('SELECT owner_id FROM shares WHERE share_id = ?').get(shareId) as
-        | { owner_id: string }
-        | undefined;
+      const row = this.db
+        .prepare("SELECT owner_id FROM shares WHERE share_id = ?")
+        .get(shareId) as { owner_id: string } | undefined;
       if (row === undefined) {
         // 分享还不存在：这是 owner 首次 claim，创建一条占位记录。
         // 真正的注册信息（sessionId 等）由 WebSocket 注册时补全。
@@ -334,18 +382,18 @@ export class ShareStore {
              VALUES (?, ?, '', '', 'open', 'view', 0, '[]', NULL, 0, ?, 1)`,
           )
           .run(shareId, ownerId, now);
-        this.db.exec('COMMIT');
-        return 'claimed';
+        this.db.exec("COMMIT");
+        return "claimed";
       }
       if (row.owner_id === ownerId) {
-        this.db.exec('COMMIT');
-        return 'already-owned';
+        this.db.exec("COMMIT");
+        return "already-owned";
       }
       // 分享已属于另一个 owner——拒绝，不覆盖
-      this.db.exec('ROLLBACK');
-      return 'owned-by-another';
+      this.db.exec("ROLLBACK");
+      return "owned-by-another";
     } catch (error) {
-      this.db.exec('ROLLBACK');
+      this.db.exec("ROLLBACK");
       throw error;
     }
   }
@@ -358,7 +406,9 @@ export class ShareStore {
    */
   stop(shareId: string, ownerId: string): boolean {
     const result = this.db
-      .prepare('UPDATE shares SET stopped = 1, access_version = access_version + 1 WHERE share_id = ? AND owner_id = ? AND stopped = 0')
+      .prepare(
+        "UPDATE shares SET stopped = 1, access_version = access_version + 1 WHERE share_id = ? AND owner_id = ? AND stopped = 0",
+      )
       .run(shareId, ownerId);
     return Number(result.changes) > 0;
   }
@@ -389,21 +439,27 @@ export class OwnerStore {
            provider_id = excluded.provider_id,
            tenant_id = excluded.tenant_id`,
       )
-      .run(record.ownerId, record.subjectId, record.displayName, record.providerId, record.tenantId);
+      .run(
+        record.ownerId,
+        record.subjectId,
+        record.displayName,
+        record.providerId,
+        record.tenantId,
+      );
   }
 
   /** 按 ownerId 读取。 */
   get(ownerId: string): OwnerRecord | undefined {
-    const row = this.db.prepare('SELECT * FROM owners WHERE owner_id = ?').get(ownerId) as
-      | Record<string, unknown>
-      | undefined;
+    const row = this.db
+      .prepare("SELECT * FROM owners WHERE owner_id = ?")
+      .get(ownerId) as Record<string, unknown> | undefined;
     if (row === undefined) return undefined;
     return {
-      ownerId: String(row['owner_id']),
-      subjectId: String(row['subject_id']),
-      displayName: String(row['display_name']),
-      providerId: String(row['provider_id']),
-      tenantId: String(row['tenant_id']),
+      ownerId: String(row["owner_id"]),
+      subjectId: String(row["subject_id"]),
+      displayName: String(row["display_name"]),
+      providerId: String(row["provider_id"]),
+      tenantId: String(row["tenant_id"]),
     };
   }
 
@@ -417,7 +473,12 @@ export class OwnerStore {
            expires_at = excluded.expires_at,
            revoked = excluded.revoked`,
       )
-      .run(record.credentialHash, record.ownerId, record.expiresAt, record.revoked ? 1 : 0);
+      .run(
+        record.credentialHash,
+        record.ownerId,
+        record.expiresAt,
+        record.revoked ? 1 : 0,
+      );
   }
 
   /**
@@ -426,16 +487,19 @@ export class OwnerStore {
    * @param now - 当前时间。
    * @returns 有效的记录，或 undefined。
    */
-  verifyCredential(credentialHash: string, now: number): OwnerCredentialRecord | undefined {
-    const row = this.db.prepare('SELECT * FROM owner_credentials WHERE credential_hash = ?').get(credentialHash) as
-      | Record<string, unknown>
-      | undefined;
+  verifyCredential(
+    credentialHash: string,
+    now: number,
+  ): OwnerCredentialRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM owner_credentials WHERE credential_hash = ?")
+      .get(credentialHash) as Record<string, unknown> | undefined;
     if (row === undefined) return undefined;
     const record: OwnerCredentialRecord = {
-      credentialHash: String(row['credential_hash']),
-      ownerId: String(row['owner_id']),
-      expiresAt: Number(row['expires_at']),
-      revoked: Number(row['revoked']) === 1,
+      credentialHash: String(row["credential_hash"]),
+      ownerId: String(row["owner_id"]),
+      expiresAt: Number(row["expires_at"]),
+      revoked: Number(row["revoked"]) === 1,
     };
     if (record.revoked) return undefined;
     if (record.expiresAt <= now) return undefined;
@@ -444,7 +508,11 @@ export class OwnerStore {
 
   /** 撤销一个 credential。 */
   revokeCredential(credentialHash: string): void {
-    this.db.prepare('UPDATE owner_credentials SET revoked = 1 WHERE credential_hash = ?').run(credentialHash);
+    this.db
+      .prepare(
+        "UPDATE owner_credentials SET revoked = 1 WHERE credential_hash = ?",
+      )
+      .run(credentialHash);
   }
 }
 
@@ -459,7 +527,14 @@ export class AuthCodeStore {
         `INSERT INTO owner_auth_codes (code_hash, owner_id, challenge, instance_key, expires_at, used_at)
          VALUES (?, ?, ?, ?, ?, ?)`,
       )
-      .run(record.codeHash, record.ownerId, record.challenge, record.instanceKey, record.expiresAt, record.usedAt ?? null);
+      .run(
+        record.codeHash,
+        record.ownerId,
+        record.challenge,
+        record.instanceKey,
+        record.expiresAt,
+        record.usedAt ?? null,
+      );
   }
 
   /**
@@ -476,44 +551,56 @@ export class AuthCodeStore {
    * @param now - 当前时间。
    * @returns 消费结果。
    */
-  consume(codeHash: string, now: number): { readonly kind: 'ok'; readonly record: AuthCodeRecord } | { readonly kind: 'replayed' } | { readonly kind: 'invalid' } {
-    this.db.exec('BEGIN IMMEDIATE');
+  consume(
+    codeHash: string,
+    now: number,
+  ):
+    | { readonly kind: "ok"; readonly record: AuthCodeRecord }
+    | { readonly kind: "replayed" }
+    | { readonly kind: "invalid" } {
+    this.db.exec("BEGIN IMMEDIATE");
     try {
-      const row = this.db.prepare('SELECT * FROM owner_auth_codes WHERE code_hash = ?').get(codeHash) as
-        | Record<string, unknown>
-        | undefined;
+      const row = this.db
+        .prepare("SELECT * FROM owner_auth_codes WHERE code_hash = ?")
+        .get(codeHash) as Record<string, unknown> | undefined;
       if (row === undefined) {
-        this.db.exec('ROLLBACK');
-        return { kind: 'invalid' };
+        this.db.exec("ROLLBACK");
+        return { kind: "invalid" };
       }
       const record: AuthCodeRecord = {
-        codeHash: String(row['code_hash']),
-        ownerId: String(row['owner_id']),
-        challenge: String(row['challenge']),
-        instanceKey: String(row['instance_key']),
-        expiresAt: Number(row['expires_at']),
-        usedAt: row['used_at'] === null ? undefined : Number(row['used_at']),
+        codeHash: String(row["code_hash"]),
+        ownerId: String(row["owner_id"]),
+        challenge: String(row["challenge"]),
+        instanceKey: String(row["instance_key"]),
+        expiresAt: Number(row["expires_at"]),
+        usedAt: row["used_at"] === null ? undefined : Number(row["used_at"]),
       };
       if (record.usedAt !== undefined) {
-        this.db.exec('ROLLBACK');
-        return { kind: 'replayed' };
+        this.db.exec("ROLLBACK");
+        return { kind: "replayed" };
       }
       if (record.expiresAt <= now) {
-        this.db.exec('ROLLBACK');
-        return { kind: 'invalid' };
+        this.db.exec("ROLLBACK");
+        return { kind: "invalid" };
       }
-      this.db.prepare('UPDATE owner_auth_codes SET used_at = ? WHERE code_hash = ?').run(now, codeHash);
-      this.db.exec('COMMIT');
-      return { kind: 'ok', record };
+      this.db
+        .prepare("UPDATE owner_auth_codes SET used_at = ? WHERE code_hash = ?")
+        .run(now, codeHash);
+      this.db.exec("COMMIT");
+      return { kind: "ok", record };
     } catch (error) {
-      this.db.exec('ROLLBACK');
+      this.db.exec("ROLLBACK");
       throw error;
     }
   }
 
   /** 清理过期或已用的授权码。 */
   prune(now: number): void {
-    this.db.prepare('DELETE FROM owner_auth_codes WHERE expires_at <= ? OR used_at IS NOT NULL').run(now);
+    this.db
+      .prepare(
+        "DELETE FROM owner_auth_codes WHERE expires_at <= ? OR used_at IS NOT NULL",
+      )
+      .run(now);
   }
 }
 
@@ -528,21 +615,27 @@ export class SessionStore {
         `INSERT INTO web_sessions (session_hash, user_id, scope, csrf_token, expires_at)
          VALUES (?, ?, ?, ?, ?)`,
       )
-      .run(record.sessionHash, record.userId, record.scope, record.csrfToken, record.expiresAt);
+      .run(
+        record.sessionHash,
+        record.userId,
+        record.scope,
+        record.csrfToken,
+        record.expiresAt,
+      );
   }
 
   /** 按哈希读取一个未过期的 session。 */
   get(sessionHash: string, now: number): SessionRecord | undefined {
-    const row = this.db.prepare('SELECT * FROM web_sessions WHERE session_hash = ?').get(sessionHash) as
-      | Record<string, unknown>
-      | undefined;
+    const row = this.db
+      .prepare("SELECT * FROM web_sessions WHERE session_hash = ?")
+      .get(sessionHash) as Record<string, unknown> | undefined;
     if (row === undefined) return undefined;
     const record: SessionRecord = {
-      sessionHash: String(row['session_hash']),
-      userId: String(row['user_id']),
-      scope: row['scope'] === 'owner' ? 'owner' : 'viewer',
-      csrfToken: String(row['csrf_token']),
-      expiresAt: Number(row['expires_at']),
+      sessionHash: String(row["session_hash"]),
+      userId: String(row["user_id"]),
+      scope: row["scope"] === "owner" ? "owner" : "viewer",
+      csrfToken: String(row["csrf_token"]),
+      expiresAt: Number(row["expires_at"]),
     };
     if (record.expiresAt <= now) return undefined;
     return record;
@@ -550,17 +643,19 @@ export class SessionStore {
 
   /** 删除一个 session（登出）。 */
   delete(sessionHash: string): void {
-    this.db.prepare('DELETE FROM web_sessions WHERE session_hash = ?').run(sessionHash);
+    this.db
+      .prepare("DELETE FROM web_sessions WHERE session_hash = ?")
+      .run(sessionHash);
   }
 
   /** 删除某个用户的全部 session（禁用用户时）。 */
   deleteByUser(userId: string): void {
-    this.db.prepare('DELETE FROM web_sessions WHERE user_id = ?').run(userId);
+    this.db.prepare("DELETE FROM web_sessions WHERE user_id = ?").run(userId);
   }
 
   /** 清理过期 session。 */
   prune(now: number): void {
-    this.db.prepare('DELETE FROM web_sessions WHERE expires_at <= ?').run(now);
+    this.db.prepare("DELETE FROM web_sessions WHERE expires_at <= ?").run(now);
   }
 }
 
@@ -597,13 +692,249 @@ export class AuditStore {
   /** 读取某个分享的审计事件。 */
   listByShare(shareId: string, limit = 100): Record<string, unknown>[] {
     return this.db
-      .prepare('SELECT * FROM audit_events WHERE share_id = ? ORDER BY at DESC LIMIT ?')
+      .prepare(
+        "SELECT * FROM audit_events WHERE share_id = ? ORDER BY at DESC LIMIT ?",
+      )
       .all(shareId, limit) as Record<string, unknown>[];
+  }
+
+  /** Последние события аудита (для админ-контура). */
+  listRecent(limit = 100): Record<string, unknown>[] {
+    return this.db
+      .prepare("SELECT * FROM audit_events ORDER BY at DESC LIMIT ?")
+      .all(limit) as Record<string, unknown>[];
   }
 
   /** 清理超过保留期的审计事件。 */
   prune(before: number): void {
-    this.db.prepare('DELETE FROM audit_events WHERE at < ?').run(before);
+    this.db.prepare("DELETE FROM audit_events WHERE at < ?").run(before);
+  }
+}
+
+/** Пользователь из таблицы users вместе с его ролями. */
+export interface StoredUser {
+  readonly userId: string;
+  readonly subjectId: string;
+  readonly displayName: string;
+  readonly roles: readonly UserRole[];
+  readonly passwordHash: string | undefined;
+  readonly providerId: string;
+  readonly tenantId: string;
+  readonly disabled: boolean;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+/** Входные данные для создания пользователя. */
+export interface CreateUserInput {
+  readonly userId: string;
+  readonly subjectId: string;
+  readonly displayName: string;
+  readonly passwordHash: string | undefined;
+  readonly roles: readonly UserRole[];
+  readonly providerId?: string;
+  readonly tenantId?: string;
+  readonly disabled?: boolean;
+  readonly now: number;
+}
+
+/** Патч профиля пользователя. */
+export interface UserProfilePatch {
+  readonly displayName?: string;
+  readonly disabled?: boolean;
+}
+
+/** Пользователи и их роли в SQLite. */
+export class UserStore {
+  constructor(private readonly db: DatabaseSync) {}
+
+  /**
+   * Создать пользователя вместе с ролями.
+   * @param input - данные пользователя.
+   * @throws {Error} если пользователь с таким id уже существует.
+   */
+  create(input: CreateUserInput): void {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO users (user_id, subject_id, display_name, password_hash, provider_id, tenant_id, disabled, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          input.userId,
+          input.subjectId,
+          input.displayName,
+          input.passwordHash ?? null,
+          input.providerId ?? "local",
+          input.tenantId ?? "default",
+          input.disabled === true ? 1 : 0,
+          input.now,
+          input.now,
+        );
+      this.setRolesInternal(input.userId, input.roles);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /** Найти пользователя по id. */
+  get(userId: string): StoredUser | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM users WHERE user_id = ?")
+      .get(userId) as Record<string, unknown> | undefined;
+    if (row === undefined) return undefined;
+    return this.toStoredUser(row);
+  }
+
+  /** Все пользователи, отсортированные по id. */
+  list(): StoredUser[] {
+    const rows = this.db
+      .prepare("SELECT * FROM users ORDER BY user_id")
+      .all() as Record<string, unknown>[];
+    return rows.map((row) => this.toStoredUser(row));
+  }
+
+  /** Есть ли у пользователя роль. */
+  hasRole(userId: string, role: UserRole): boolean {
+    const row = this.db
+      .prepare(
+        "SELECT 1 AS present FROM user_roles WHERE user_id = ? AND role = ?",
+      )
+      .get(userId, role) as { present: number } | undefined;
+    return row !== undefined;
+  }
+
+  /** Capabilities пользователя, выведенные из его ролей. */
+  capabilitiesOf(userId: string): RoleCapabilities {
+    return capabilitiesOf(this.rolesOf(userId));
+  }
+
+  /** Сколько пользователей имеют данную роль (для защиты последнего owner/admin). */
+  countWithRole(role: UserRole): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS n FROM user_roles WHERE role = ?")
+      .get(role) as {
+      n: number;
+    };
+    return Number(row.n);
+  }
+
+  /** Пусто ли хранилище пользователей (для решения об импорте YAML). */
+  isEmpty(): boolean {
+    const row = this.db.prepare("SELECT COUNT(*) AS n FROM users").get() as {
+      n: number;
+    };
+    return Number(row.n) === 0;
+  }
+
+  /** Обновить профиль (displayName, disabled). */
+  updateProfile(userId: string, patch: UserProfilePatch, now: number): boolean {
+    const fields: string[] = ["updated_at = ?"];
+    const values: (string | number)[] = [now];
+    if (patch.displayName !== undefined) {
+      fields.push("display_name = ?");
+      values.push(patch.displayName);
+    }
+    if (patch.disabled !== undefined) {
+      fields.push("disabled = ?");
+      values.push(patch.disabled ? 1 : 0);
+    }
+    values.push(userId);
+    const result = this.db
+      .prepare(`UPDATE users SET ${fields.join(", ")} WHERE user_id = ?`)
+      .run(...values);
+    return Number(result.changes) > 0;
+  }
+
+  /** Заменить хеш пароля. */
+  setPasswordHash(userId: string, hash: string, now: number): boolean {
+    const result = this.db
+      .prepare(
+        "UPDATE users SET password_hash = ?, updated_at = ? WHERE user_id = ?",
+      )
+      .run(hash, now, userId);
+    return Number(result.changes) > 0;
+  }
+
+  /** Заменить набор ролей целиком. */
+  setRoles(userId: string, roles: readonly UserRole[], now: number): boolean {
+    if (this.get(userId) === undefined) return false;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.setRolesInternal(userId, roles);
+      this.db
+        .prepare("UPDATE users SET updated_at = ? WHERE user_id = ?")
+        .run(now, userId);
+      this.db.exec("COMMIT");
+      return true;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /** Удалить пользователя (роли уходят каскадом). */
+  delete(userId: string): boolean {
+    const result = this.db
+      .prepare("DELETE FROM users WHERE user_id = ?")
+      .run(userId);
+    return Number(result.changes) > 0;
+  }
+
+  /**
+   * Импортировать пользователей, пропуская уже существующие.
+   * @param records - импортируемые записи.
+   * @param now - текущее время.
+   * @returns сколько пользователей реально добавлено.
+   */
+  importUsers(
+    records: readonly Omit<CreateUserInput, "now">[],
+    now: number,
+  ): number {
+    let imported = 0;
+    for (const record of records) {
+      if (this.get(record.userId) !== undefined) continue;
+      this.create({ ...record, now });
+      imported += 1;
+    }
+    return imported;
+  }
+
+  private toStoredUser(row: Record<string, unknown>): StoredUser {
+    const userId = String(row["user_id"]);
+    return {
+      userId,
+      subjectId: String(row["subject_id"]),
+      displayName: String(row["display_name"]),
+      roles: this.rolesOf(userId),
+      passwordHash:
+        row["password_hash"] === null
+          ? undefined
+          : String(row["password_hash"]),
+      providerId: String(row["provider_id"]),
+      tenantId: String(row["tenant_id"]),
+      disabled: Number(row["disabled"]) === 1,
+      createdAt: Number(row["created_at"]),
+      updatedAt: Number(row["updated_at"]),
+    };
+  }
+
+  private rolesOf(userId: string): UserRole[] {
+    const rows = this.db
+      .prepare("SELECT role FROM user_roles WHERE user_id = ? ORDER BY role")
+      .all(userId) as { role: string }[];
+    return rows.map((row) => row.role).filter(isUserRole);
+  }
+
+  private setRolesInternal(userId: string, roles: readonly UserRole[]): void {
+    this.db.prepare("DELETE FROM user_roles WHERE user_id = ?").run(userId);
+    const stmt = this.db.prepare(
+      "INSERT OR IGNORE INTO user_roles (user_id, role) VALUES (?, ?)",
+    );
+    for (const role of new Set(roles)) stmt.run(userId, role);
   }
 }
 
@@ -615,6 +946,7 @@ export interface Stores {
   readonly authCodes: AuthCodeStore;
   readonly sessions: SessionStore;
   readonly audit: AuditStore;
+  readonly users: UserStore;
 }
 
 /**
@@ -631,5 +963,6 @@ export function openStores(path: string): Stores {
     authCodes: new AuthCodeStore(db),
     sessions: new SessionStore(db),
     audit: new AuditStore(db),
+    users: new UserStore(db),
   };
 }

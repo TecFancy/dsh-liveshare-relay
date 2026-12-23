@@ -5,16 +5,30 @@
  * 要求 `sessionOwnerId`，而它只能从这里的登录流程获得。
  */
 
-import type { IncomingMessage, ServerResponse } from 'node:http';
-import { readForm, sendHtml, sendRedirect, isSecureRequest, clientIp } from '../http/index.js';
-import { COOKIE_NAMES, buildSetCookie, buildClearCookie, readCookie, type SessionService } from '../auth/session.js';
-import { verifyPassword, DUMMY_PASSWORD_HASH, type UserDirectory } from '../auth/users.js';
-import type { RateLimiter } from '../auth/rate-limit.js';
-import { safeReturnTo } from '../auth/redirect.js';
+import type { IncomingMessage, ServerResponse } from "node:http";
+import {
+  readForm,
+  sendHtml,
+  sendRedirect,
+  isSecureRequest,
+  clientIp,
+} from "../http/index.js";
+import {
+  COOKIE_NAMES,
+  buildSetCookie,
+  buildClearCookie,
+  readCookie,
+  type SessionService,
+} from "../auth/session.js";
+import type { UserDirectory } from "../auth/users.js";
+import type { AuthRegistry } from "../auth/providers/registry.js";
+import type { RateLimiter } from "../auth/rate-limit.js";
+import { safeReturnTo } from "../auth/redirect.js";
 
 /** 登录端点的依赖。 */
 export interface LoginDeps {
   readonly users: UserDirectory;
+  readonly auth: AuthRegistry;
   readonly sessions: SessionService;
   readonly limiter: RateLimiter;
   readonly trustProxy: boolean;
@@ -31,13 +45,17 @@ export interface LoginDeps {
  * @param deps - 依赖。
  * @returns userId，或 undefined。
  */
-export function currentOwnerId(req: IncomingMessage, deps: LoginDeps): string | undefined {
+export function currentOwnerId(
+  req: IncomingMessage,
+  deps: LoginDeps,
+): string | undefined {
   const token = readCookie(req.headers.cookie, COOKIE_NAMES.owner);
-  if (token === '') return undefined;
-  const record = deps.sessions.verify(token, 'owner', deps.now());
+  if (token === "") return undefined;
+  const record = deps.sessions.verify(token, "owner", deps.now());
   if (record === undefined) return undefined;
-  // 必须是 owner 角色
-  if (!deps.users.hasRole(record.userId, 'owner')) return undefined;
+  // 必须是 owner-способный аккаунт (capability выводится из ролей)
+  if (!deps.users.capabilitiesOf(record.userId).canAuthorizeHost)
+    return undefined;
   return record.userId;
 }
 
@@ -51,22 +69,32 @@ export function currentOwnerId(req: IncomingMessage, deps: LoginDeps): string | 
  * @param deps - 依赖。
  * @returns ownerId，或 undefined 表示用户不存在或不是 owner。
  */
-export function ensureOwnerRecord(userId: string, deps: LoginDeps & { readonly owners: import('../store/index.js').OwnerStore }): string | undefined {
+export function ensureOwnerRecord(
+  userId: string,
+  deps: LoginDeps & { readonly owners: import("../store/index.js").OwnerStore },
+): string | undefined {
   const user = deps.users.find(userId);
-  if (user === undefined || !user.roles.includes('owner')) return undefined;
+  if (user === undefined || !deps.users.capabilitiesOf(userId).canAuthorizeHost)
+    return undefined;
   deps.owners.upsert({
     ownerId: user.userId,
     subjectId: user.subjectId,
     displayName: user.displayName,
-    providerId: 'relay',
-    tenantId: 'default',
+    providerId: "relay",
+    tenantId: "default",
   });
   return user.userId;
 }
 
 /** 渲染登录页。 */
-function renderLoginPage(options: { error?: string; returnTo: string }): string {
-  const error = options.error === undefined ? '' : `<p class="error">${escapeHtml(options.error)}</p>`;
+function renderLoginPage(options: {
+  error?: string;
+  returnTo: string;
+}): string {
+  const error =
+    options.error === undefined
+      ? ""
+      : `<p class="error">${escapeHtml(options.error)}</p>`;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Sign in to the relay</title>
@@ -94,19 +122,24 @@ ${error}
 
 function escapeHtml(value: string): string {
   return value
-    .replace(/&/gu, '&amp;')
-    .replace(/</gu, '&lt;')
-    .replace(/>/gu, '&gt;')
-    .replace(/"/gu, '&quot;')
-    .replace(/'/gu, '&#39;');
+    .replace(/&/gu, "&amp;")
+    .replace(/</gu, "&lt;")
+    .replace(/>/gu, "&gt;")
+    .replace(/"/gu, "&quot;")
+    .replace(/'/gu, "&#39;");
 }
 
 /**
  * 处理 `GET /__liveshare/owner-login`：渲染登录页。
  */
-export function handleLoginPage(req: IncomingMessage, res: ServerResponse, url: URL, deps: LoginDeps): void {
+export function handleLoginPage(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  deps: LoginDeps,
+): void {
   const existing = currentOwnerId(req, deps);
-  const returnTo = safeReturnTo(url.searchParams.get('returnTo') ?? '/');
+  const returnTo = safeReturnTo(url.searchParams.get("returnTo") ?? "/");
   if (existing !== undefined) {
     sendRedirect(res, 302, returnTo);
     return;
@@ -128,8 +161,15 @@ export async function handleLoginSubmit(
 
   if (deps.limiter.isBlocked(ip, now)) {
     const retryAfter = Math.ceil(deps.limiter.retryAfterMs(ip, now) / 1000);
-    res.setHeader('retry-after', String(retryAfter));
-    sendHtml(res, 429, renderLoginPage({ error: 'Too many attempts. Try again later.', returnTo: '/' }));
+    res.setHeader("retry-after", String(retryAfter));
+    sendHtml(
+      res,
+      429,
+      renderLoginPage({
+        error: "Too many attempts. Try again later.",
+        returnTo: "/",
+      }),
+    );
     return;
   }
 
@@ -137,39 +177,53 @@ export async function handleLoginSubmit(
   try {
     form = await readForm(req, maxBodyBytes);
   } catch {
-    sendHtml(res, 400, renderLoginPage({ error: 'The form could not be read.', returnTo: '/' }));
+    sendHtml(
+      res,
+      400,
+      renderLoginPage({ error: "The form could not be read.", returnTo: "/" }),
+    );
     return;
   }
 
-  const userId = form['user'] ?? '';
-  const password = form['password'] ?? '';
-  const returnTo = safeReturnTo(form['returnTo'] ?? '/');
+  const userId = form["user"] ?? "";
+  const password = form["password"] ?? "";
+  const returnTo = safeReturnTo(form["returnTo"] ?? "/");
 
-  const user = deps.users.find(userId);
-  // 用户不存在和密码错误返回同样的错误；未知用户也要跑一次 scrypt，
-  // 否则「存在」比「不存在」慢一个数量级，计时就能枚举用户名。
-  let ok = false;
-  if (user === undefined) {
-    await verifyPassword(password, DUMMY_PASSWORD_HASH);
-  } else {
-    ok = await verifyPassword(password, user.passwordHash);
-  }
-  if (!ok || user === undefined) {
+  // 认证走 провайдер: он сам выравнивает время ответа для неизвестного
+  // пользователя, чтобы нельзя было перечислять логины.
+  const result = await deps.auth.authenticate("local-password", {
+    userId,
+    secret: password,
+    ip,
+    now,
+  });
+  if (!result.ok) {
     deps.limiter.recordFailure(ip, now);
-    sendHtml(res, 401, renderLoginPage({ error: 'Invalid user or password.', returnTo }));
+    sendHtml(
+      res,
+      401,
+      renderLoginPage({ error: "Invalid user or password.", returnTo }),
+    );
     return;
   }
-  if (!user.roles.includes('owner')) {
+  if (!deps.users.capabilitiesOf(result.userId).canAuthorizeHost) {
     deps.limiter.recordFailure(ip, now);
-    sendHtml(res, 403, renderLoginPage({ error: 'This account cannot authorize a Harness host.', returnTo }));
+    sendHtml(
+      res,
+      403,
+      renderLoginPage({
+        error: "This account cannot authorize a Harness host.",
+        returnTo,
+      }),
+    );
     return;
   }
 
   deps.limiter.recordSuccess(ip);
-  const issued = deps.sessions.issue(user.userId, 'owner', now);
+  const issued = deps.sessions.issue(result.userId, "owner", now);
   const secure = isSecureRequest(req, deps.trustProxy, deps.publicUrl);
   res.setHeader(
-    'set-cookie',
+    "set-cookie",
     buildSetCookie(COOKIE_NAMES.owner, issued.token, {
       maxAgeSeconds: Math.floor((issued.expiresAt - now) / 1000),
       secure,
@@ -181,10 +235,14 @@ export async function handleLoginSubmit(
 /**
  * 处理 `POST /__liveshare/owner-logout`：清除 session。
  */
-export function handleLogout(req: IncomingMessage, res: ServerResponse, deps: LoginDeps): void {
+export function handleLogout(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: LoginDeps,
+): void {
   const token = readCookie(req.headers.cookie, COOKIE_NAMES.owner);
-  if (token !== '') deps.sessions.revoke(token);
+  if (token !== "") deps.sessions.revoke(token);
   const secure = isSecureRequest(req, deps.trustProxy, deps.publicUrl);
-  res.setHeader('set-cookie', buildClearCookie(COOKIE_NAMES.owner, { secure }));
-  sendRedirect(res, 302, '/__liveshare/owner-login');
+  res.setHeader("set-cookie", buildClearCookie(COOKIE_NAMES.owner, { secure }));
+  sendRedirect(res, 302, "/__liveshare/owner-login");
 }

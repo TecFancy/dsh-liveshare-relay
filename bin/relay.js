@@ -6,7 +6,7 @@
  * two conveniences a published package needs: `--help` / `--version`, and a password-hash
  * helper for users.yaml, before handing control to the compiled server.
  */
-import { readFileSync } from 'node:fs'
+import { readFileSync } from "node:fs";
 
 const USAGE = `dsh-liveshare-relay — self-hosted relay for DeepSeek Harness LiveShare sessions
 
@@ -16,45 +16,73 @@ Usage:
   dsh-liveshare-relay --version       print the package version
   dsh-liveshare-relay hash-password <password>
                                       print a users.yaml password hash (scrypt)
+  dsh-liveshare-relay user <command>  manage users in the SQLite store
+
+User commands:
+  user add <id> [--password <p>] [--display-name <n>] [--role <role>...]
+  user remove <id>
+  user list
+  user reset-password <id> [--password <p>]
+  user set-role <id> --role <role> [--remove]
+  user disable <id>
+  user enable <id>
+  user import <path>
+  user export <path>
 
 Required environment:
   RELAY_SIGNING_SECRET    base64url secret, >= 32 bytes, signs owner credentials
 
 Common environment:
-  RELAY_USERS_FILE        path to users.yaml (default ./data/users.yaml); needs at least
-                          one user, and an "owner" role to authorize a DSH host
+  RELAY_USERS_FILE        path to users.yaml; imported into SQLite on first start
+                          (needs an "owner" role to authorize a DSH host)
   RELAY_HOST              listen address (default 127.0.0.1)
   RELAY_PORT              listen port (default 8787)
   RELAY_DATABASE_PATH     SQLite file (default ./data/relay.db)
   RELAY_PUBLIC_URL        public base URL, decides the Secure cookie flag
   RELAY_TRUST_PROXY       trust X-Forwarded-For / X-Forwarded-Proto (default false)
+  RELAY_ADMIN_TOKEN       enables the admin API (empty = disabled)
+  RELAY_ADMIN_LOCALHOST_ONLY  restrict admin API to loopback (default true)
+  RELAY_LOG_ENABLED       enable logging (default false)
+  RELAY_LOG_LEVEL         error|warn|info|debug|trace (default info)
+  RELAY_LOG_FORMAT        json|text (default json)
+  RELAY_LOG_DEST          stdout|stderr|<file> (default stderr)
+  RELAY_AUTH_PROVIDERS    comma-separated provider ids (default local-password)
 
 Full configuration and deployment notes: https://github.com/TecFancy/dsh-liveshare-relay
-`
+`;
 
-const argv = process.argv.slice(2)
+const argv = process.argv.slice(2);
 
-if (argv.includes('--help') || argv.includes('-h')) {
-  process.stdout.write(USAGE)
-  process.exit(0)
+if (argv.includes("--help") || argv.includes("-h")) {
+  process.stdout.write(USAGE);
+  process.exit(0);
 }
 
-if (argv.includes('--version') || argv.includes('-v')) {
-  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-  process.stdout.write(`${String(pkg.version)}\n`)
-  process.exit(0)
+if (argv.includes("--version") || argv.includes("-v")) {
+  const pkg = JSON.parse(
+    readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+  );
+  process.stdout.write(`${String(pkg.version)}\n`);
+  process.exit(0);
 }
 
-if (argv[0] === 'hash-password') {
-  const password = argv[1]
-  if (password === undefined || password === '') {
-    process.stderr.write('usage: dsh-liveshare-relay hash-password <password>\n')
-    process.exit(2)
+if (argv[0] === "hash-password") {
+  const password = argv[1];
+  if (password === undefined || password === "") {
+    process.stderr.write(
+      "usage: dsh-liveshare-relay hash-password <password>\n",
+    );
+    process.exit(2);
   }
-  const { hashPassword } = await import('../lib/auth/users.js')
-  process.stdout.write(`${await hashPassword(password)}\n`)
-  process.exit(0)
+  const { hashPassword } = await import("../lib/auth/users.js");
+  process.stdout.write(`${await hashPassword(password)}\n`);
+  process.exit(0);
 }
 
-const { main } = await import('../lib/main.js')
-await main()
+if (argv[0] === "user") {
+  const { runCli } = await import("../lib/cli/index.js");
+  process.exit(await runCli(argv));
+}
+
+const { main } = await import("../lib/main.js");
+await main();

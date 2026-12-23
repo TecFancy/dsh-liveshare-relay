@@ -33,6 +33,13 @@ no anonymous viewer path.
 - Bounded resources: asset cache (64 MB), per-viewer/per-share stream limits with LRU eviction,
   request body and WebSocket payload caps, login rate limiting, stream idle TTL below the owner's.
 - SQLite storage (Node's built-in `node:sqlite`); credentials and sessions are stored hashed only.
+- User directory in SQLite with roles `owner`, `viewer`, `watch-only`, `banned`, `admin`; YAML is
+  imported once and can be exported again.
+- Admin REST API guarded by a separate `RELAY_ADMIN_TOKEN` (loopback-only by default); every
+  admin action is audited.
+- Optional structured logging, disabled by default, with secret redaction.
+- Pluggable authentication: `local-password` today, with a documented provider contract reserved
+  for OIDC/Keycloak, WebAuthn, magic-link and mTLS.
 
 ## Requirements
 
@@ -115,8 +122,20 @@ HTTP.
 | `RELAY_SESSION_TTL_MS` | no | `43200000` | Login session lifetime (12 hours) |
 | `RELAY_LOGIN_MAX_ATTEMPTS` | no | `10` | Failed logins per IP per window |
 | `RELAY_LOGIN_WINDOW_MS` | no | `900000` | Login rate-limit window |
+| `RELAY_ADMIN_TOKEN` | no | — | Enables the admin API. Empty disables it (404). |
+| `RELAY_ADMIN_LOCALHOST_ONLY` | no | `true` | Restrict the admin API to loopback addresses. |
+| `RELAY_LOG_ENABLED` | no | `false` | Enable structured logging. |
+| `RELAY_LOG_LEVEL` | no | `info` | `error` / `warn` / `info` / `debug` / `trace`. |
+| `RELAY_LOG_FORMAT` | no | `json` | `json` or `text`. |
+| `RELAY_LOG_DEST` | no | `stderr` | `stdout`, `stderr`, or a file path. |
+| `RELAY_LOG_INCLUDE_META` | no | `true` | Include request context (ip, userId, shareId). |
+| `RELAY_AUTH_PROVIDERS` | no | `local-password` | Enabled auth provider ids. |
 
-## users.yaml
+## User store and roles
+
+Users live in SQLite (`users` / `user_roles` tables). `users.yaml` is an import/export format: on
+first start, if the user table is empty and `RELAY_USERS_FILE` exists, it is imported once. After
+that, manage users with the CLI or the admin API. Regenerating the file does not overwrite users.
 
 ```yaml
 users:
@@ -131,9 +150,70 @@ users:
 
 Generate the hash with `dsh-liveshare-relay hash-password 'your-password'` and paste the whole
 output into `password:` — the file above is a format sketch, the literal `scrypt$<salt>$<hash>` will
-not authenticate. `owner` may authorize a DSH host and publish shares; `viewer` may sign in to read
-them. One account can hold both. Startup only needs at least one user; the `owner` role is checked
-at login time.
+not authenticate.
+
+Roles:
+
+| Role | Meaning |
+|---|---|
+| `owner` | May authorize a DSH host and publish shares. |
+| `viewer` | May sign in to read and interact with shared sessions. |
+| `watch-only` | May sign in read-only (capability flag; the relay forwards an opaque tunnel). |
+| `banned` | Authentication is refused outright. |
+| `admin` | May call the admin API, in addition to `RELAY_ADMIN_TOKEN`. |
+
+One account may hold several roles (an owner usually also reads its own shares). Startup only needs
+at least one user; the `owner` role is checked at login time.
+
+### User CLI
+
+```sh
+dsh-liveshare-relay user add <id> [--password <p>] [--display-name <n>] [--role <role>...]
+dsh-liveshare-relay user remove <id>
+dsh-liveshare-relay user list
+dsh-liveshare-relay user reset-password <id> [--password <p>]
+dsh-liveshare-relay user set-role <id> --role <role> [--remove]
+dsh-liveshare-relay user disable <id>
+dsh-liveshare-relay user enable <id>
+dsh-liveshare-relay user import <path>
+dsh-liveshare-relay user export <path>
+```
+
+When `--password` is omitted, a random password is generated and printed. The CLI refuses to remove
+or disable the last `owner`/`admin`.
+
+### Admin API
+
+The admin API is disabled while `RELAY_ADMIN_TOKEN` is empty. When set, it is reachable at
+`/__liveshare/admin/*` (loopback-only by default) and authenticated with
+`Authorization: Bearer <token>` or `X-Relay-Admin-Token`. Every action is written to the audit log.
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/__liveshare/admin/users` | List users |
+| `POST` | `/__liveshare/admin/users` | Create a user |
+| `GET` | `/__liveshare/admin/users/:id` | Read one user |
+| `PATCH` | `/__liveshare/admin/users/:id` | Update `displayName` / `disabled` |
+| `DELETE` | `/__liveshare/admin/users/:id` | Delete a user |
+| `POST` | `/__liveshare/admin/users/:id/password` | Reset the password |
+| `PUT` | `/__liveshare/admin/users/:id/roles` | Replace the role set |
+| `GET` | `/__liveshare/admin/audit` | Recent audit events |
+| `GET` | `/__liveshare/admin/health` | Liveness probe |
+
+### Logging
+
+Logging is off by default. Enable it with `RELAY_LOG_ENABLED=true` and tune `RELAY_LOG_LEVEL`,
+`RELAY_LOG_FORMAT`, `RELAY_LOG_DEST`, `RELAY_LOG_INCLUDE_META`. Secrets (passwords, tokens,
+credentials, cookies, the admin token) are redacted before output; frame contents are never logged,
+only metadata.
+
+### Authentication providers
+
+The current password + scrypt path is one provider (`local-password`) behind a registry. Set
+`RELAY_AUTH_PROVIDERS` to a comma-separated list of provider ids; `local-password` is always
+available. Reserved ids for future providers — `oidc`, `webauthn`, `magic-link`, `mtls` — are
+registered as stubs and report `provider-unavailable` until implemented. The provider contract is
+documented in `src/auth/providers/types.ts`.
 
 ## How it works
 

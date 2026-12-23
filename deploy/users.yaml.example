@@ -1,12 +1,19 @@
-# users.yaml — relay accounts
+# users.yaml — relay accounts (imported into SQLite on first start)
 #
 # Generate a hash with:
 #   dsh-liveshare-relay hash-password 'your-password'
 #
+# This file is an import/export format: the relay imports it into its SQLite
+# store when the user table is empty, then manages users through the CLI or the
+# admin API. Regenerating the file does not overwrite existing users.
+#
 # Roles:
-#   owner  — may log in, authorize a DSH host, and publish shares
-#   viewer — may sign in to view shared sessions
-# One account may hold both roles (an owner usually also reads its own shares).
+#   owner      — may log in, authorize a DSH host, and publish shares
+#   viewer     — may sign in to view and interact with shared sessions
+#   watch-only — may sign in read-only (capability flag)
+#   banned     — authentication is refused
+#   admin      — may call the admin API
+# One account may hold several roles (an owner usually also reads its own shares).
 users:
   alice:
     subjectId: alice

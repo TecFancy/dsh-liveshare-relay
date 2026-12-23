@@ -6,8 +6,18 @@
  * 的「过门即全权限」不同。
  */
 
-import { readFileSync } from 'node:fs';
-import { scrypt, timingSafeEqual, randomBytes, type ScryptOptions } from 'node:crypto';
+import { readFileSync } from "node:fs";
+import {
+  scrypt,
+  timingSafeEqual,
+  randomBytes,
+  type ScryptOptions,
+} from "node:crypto";
+import { isUserRole, type RoleCapabilities, type UserRole } from "./roles.js";
+import type { StoredUser, UserStore } from "../store/index.js";
+
+// Реэкспорт для совместимости с существующими импортёрами (`UserRole`).
+export type { RoleCapabilities, UserRole } from "./roles.js";
 
 /**
  * scrypt 的 Promise 包装。
@@ -15,7 +25,12 @@ import { scrypt, timingSafeEqual, randomBytes, type ScryptOptions } from 'node:c
  * 不用 `promisify(scrypt)`：它的类型签名只接受三个参数，丢掉 options，
  * 导致 N/r/p 参数无法传入。这里显式包装。
  */
-function scryptAsync(password: string, salt: Buffer, keylen: number, options: ScryptOptions): Promise<Buffer> {
+function scryptAsync(
+  password: string,
+  salt: Buffer,
+  keylen: number,
+  options: ScryptOptions,
+): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     scrypt(password, salt, keylen, options, (error, derived) => {
       if (error !== null) reject(error);
@@ -30,10 +45,7 @@ const SCRYPT_R = 8;
 const SCRYPT_P = 1;
 const SCRYPT_KEYLEN = 64;
 
-/** 一个用户的角色。 */
-export type UserRole = 'owner' | 'viewer';
-
-/** 用户目录里的一个用户。 */
+/** 用户目录里的一个用户 (YAML-форма). */
 export interface UserRecord {
   readonly userId: string;
   readonly subjectId: string;
@@ -47,7 +59,7 @@ export interface UserRecord {
 export class UsersFileError extends Error {
   constructor(message: string) {
     super(message);
-    this.name = 'UsersFileError';
+    this.name = "UsersFileError";
   }
 }
 
@@ -77,9 +89,11 @@ function parseUsersYaml(text: string): UserRecord[] {
     if (current.passwordHash === undefined) {
       throw new UsersFileError(`user ${current.userId} has no password hash`);
     }
-    const roles = (current.roles ?? []).filter((r): r is UserRole => r === 'owner' || r === 'viewer');
+    const roles = (current.roles ?? []).filter(isUserRole);
     if (roles.length === 0) {
-      throw new UsersFileError(`user ${current.userId} has no valid role (owner or viewer)`);
+      throw new UsersFileError(
+        `user ${current.userId} has no valid role (${USER_ROLES_HINT})`,
+      );
     }
     users.push({
       userId: current.userId,
@@ -91,15 +105,15 @@ function parseUsersYaml(text: string): UserRecord[] {
     current = {};
   };
 
-  for (const rawLine of text.split('\n')) {
-    const line = rawLine.replace(/\r$/u, '');
-    if (line.trim() === '' || line.trimStart().startsWith('#')) continue;
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.replace(/\r$/u, "");
+    if (line.trim() === "" || line.trimStart().startsWith("#")) continue;
     const indent = line.length - line.trimStart().length;
     const trimmed = line.trim();
 
     if (indent === 0) {
       inRoles = false;
-      if (trimmed === 'users:') {
+      if (trimmed === "users:") {
         inUsers = true;
         continue;
       }
@@ -108,31 +122,31 @@ function parseUsersYaml(text: string): UserRecord[] {
     if (!inUsers) continue;
 
     // 用户 id 行：两个空格缩进 + `id:`
-    if (indent === 2 && trimmed.endsWith(':')) {
+    if (indent === 2 && trimmed.endsWith(":")) {
       flush();
       current = { userId: trimmed.slice(0, -1) };
       continue;
     }
     // 用户属性：四个空格缩进
     if (indent === 4) {
-      const colon = trimmed.indexOf(':');
+      const colon = trimmed.indexOf(":");
       if (colon === -1) throw new UsersFileError(`malformed line: ${trimmed}`);
       const key = trimmed.slice(0, colon).trim();
       const value = trimmed.slice(colon + 1).trim();
-      if (key === 'roles') {
+      if (key === "roles") {
         inRoles = true;
         current.roles = [];
         continue;
       }
       inRoles = false;
-      if (key === 'subjectId') current.subjectId = value;
-      else if (key === 'displayName') current.displayName = value;
-      else if (key === 'password') current.passwordHash = value;
+      if (key === "subjectId") current.subjectId = value;
+      else if (key === "displayName") current.displayName = value;
+      else if (key === "password") current.passwordHash = value;
       else throw new UsersFileError(`unknown user field: ${key}`);
       continue;
     }
     // 角色列表项：六个空格缩进 + `- owner`
-    if (indent === 6 && inRoles && trimmed.startsWith('- ')) {
+    if (indent === 6 && inRoles && trimmed.startsWith("- ")) {
       current.roles?.push(trimmed.slice(2).trim());
       continue;
     }
@@ -151,9 +165,11 @@ function parseUsersYaml(text: string): UserRecord[] {
 export function loadUsers(path: string): UserRecord[] {
   let text: string;
   try {
-    text = readFileSync(path, 'utf8');
+    text = readFileSync(path, "utf8");
   } catch (error) {
-    throw new UsersFileError(`cannot read users file ${path}: ${error instanceof Error ? error.message : String(error)}`);
+    throw new UsersFileError(
+      `cannot read users file ${path}: ${error instanceof Error ? error.message : String(error)}`,
+    );
   }
   const users = parseUsersYaml(text);
   if (users.length === 0) {
@@ -161,10 +177,38 @@ export function loadUsers(path: string): UserRecord[] {
   }
   const ids = new Set<string>();
   for (const user of users) {
-    if (ids.has(user.userId)) throw new UsersFileError(`duplicate user id: ${user.userId}`);
+    if (ids.has(user.userId))
+      throw new UsersFileError(`duplicate user id: ${user.userId}`);
     ids.add(user.userId);
   }
   return users;
+}
+
+/**
+ * Сериализовать пользователей обратно в users.yaml.
+ *
+ * Минимальный сериализатор без YAML-библиотеки: значения должны быть простыми
+ * строками без переводов строк. Для экспорта из CLI этого достаточно.
+ * @param users - записи пользователей.
+ * @returns текст users.yaml.
+ * @throws {UsersFileError} значение содержит перевод строки.
+ */
+export function exportUsersYaml(users: readonly UserRecord[]): string {
+  const lines: string[] = ["users:"];
+  for (const user of users) {
+    if (/[\r\n]/u.test(user.userId)) {
+      throw new UsersFileError(
+        `user id contains a newline: ${JSON.stringify(user.userId)}`,
+      );
+    }
+    lines.push(`  ${user.userId}:`);
+    lines.push(`    subjectId: ${user.subjectId}`);
+    lines.push(`    displayName: ${user.displayName}`);
+    lines.push(`    password: ${user.passwordHash}`);
+    lines.push("    roles:");
+    for (const role of user.roles) lines.push(`      - ${role}`);
+  }
+  return `${lines.join("\n")}\n`;
 }
 
 /**
@@ -179,7 +223,7 @@ export async function hashPassword(password: string): Promise<string> {
     r: SCRYPT_R,
     p: SCRYPT_P,
   })) as Buffer;
-  return `scrypt$${salt.toString('base64url')}$${derived.toString('base64url')}`;
+  return `scrypt$${salt.toString("base64url")}$${derived.toString("base64url")}`;
 }
 
 /**
@@ -190,7 +234,7 @@ export async function hashPassword(password: string): Promise<string> {
  * 值由 `hashPassword('dsh-liveshare-relay-dummy-password')` 生成，密码本身无意义。
  */
 export const DUMMY_PASSWORD_HASH =
-  'scrypt$Cv3vntarZzhajNYGyc0Tpw$FG9x5D6AIcFMUqATTIejRcHpYd0pg6cDL5ZuOZiKppI8rIt2LUQQ7xi5uWr0qIAPTJFI0kA4JyXpFqeFXtYoXA';
+  "scrypt$Cv3vntarZzhajNYGyc0Tpw$FG9x5D6AIcFMUqATTIejRcHpYd0pg6cDL5ZuOZiKppI8rIt2LUQQ7xi5uWr0qIAPTJFI0kA4JyXpFqeFXtYoXA";
 
 /**
  * 校验密码。
@@ -201,11 +245,14 @@ export const DUMMY_PASSWORD_HASH =
  * @param stored - 存储的哈希。
  * @returns 是否匹配。
  */
-export async function verifyPassword(password: string, stored: string): Promise<boolean> {
-  const parts = stored.split('$');
-  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
-  const salt = Buffer.from(parts[1] ?? '', 'base64url');
-  const expected = Buffer.from(parts[2] ?? '', 'base64url');
+export async function verifyPassword(
+  password: string,
+  stored: string,
+): Promise<boolean> {
+  const parts = stored.split("$");
+  if (parts.length !== 3 || parts[0] !== "scrypt") return false;
+  const salt = Buffer.from(parts[1] ?? "", "base64url");
+  const expected = Buffer.from(parts[2] ?? "", "base64url");
   if (salt.length === 0 || expected.length === 0) return false;
   let derived: Buffer;
   try {
@@ -221,26 +268,36 @@ export async function verifyPassword(password: string, stored: string): Promise<
   return timingSafeEqual(derived, expected);
 }
 
-/** 用户目录的查询接口。 */
+/** Подсказка допустимых ролей для сообщений об ошибках. */
+const USER_ROLES_HINT = "owner, viewer, watch-only, banned, admin";
+
+/**
+ * 用户目录: тонкая обёртка над `UserStore` в SQLite.
+ *
+ * Сигнатуры (`find`, `hasRole`, `all`) сохранены, чтобы обработчики входа не
+ * менялись. `node:sqlite` синхронный, поэтому прямой запрос на каждый вызов
+ * допустим: пользователей мало, а `hasRole` вызывается раз на запрос.
+ */
 export class UserDirectory {
-  private readonly byId: Map<string, UserRecord>;
+  constructor(private readonly store: UserStore) {}
 
-  constructor(users: readonly UserRecord[]) {
-    this.byId = new Map(users.map((user) => [user.userId, user]));
+  /** 按 id 查找. */
+  find(userId: string): StoredUser | undefined {
+    return this.store.get(userId);
   }
 
-  /** 按 id 查找。 */
-  find(userId: string): UserRecord | undefined {
-    return this.byId.get(userId);
-  }
-
-  /** 判断用户是否有某个角色。 */
+  /** 判断用户是否有某个角色. */
   hasRole(userId: string, role: UserRole): boolean {
-    return this.byId.get(userId)?.roles.includes(role) ?? false;
+    return this.store.hasRole(userId, role);
   }
 
-  /** 全部用户。 */
-  all(): UserRecord[] {
-    return [...this.byId.values()];
+  /** Capabilities пользователя. */
+  capabilitiesOf(userId: string): RoleCapabilities {
+    return this.store.capabilitiesOf(userId);
+  }
+
+  /** 全部用户. */
+  all(): StoredUser[] {
+    return this.store.list();
   }
 }
