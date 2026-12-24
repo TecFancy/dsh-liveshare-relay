@@ -1615,6 +1615,151 @@ describe("watch-only 过滤（политика шара и роль пользо
   });
 });
 
+describe("owner 管理 политики share（owner-credential, без статического токена）", () => {
+  const policyUrl = (shareId: string): string =>
+    `${baseUrl}/__liveshare/share/policy?shareId=${encodeURIComponent(shareId)}`;
+
+  const ownerHeaders = (): Record<string, string> => ({
+    "x-liveshare-owner-credential": credential,
+  });
+
+  async function claimShare(shareId: string): Promise<void> {
+    const res = await fetch(
+      `${baseUrl}/__liveshare/share/claim?shareId=${encodeURIComponent(shareId)}`,
+      {
+        method: "POST",
+        headers: {
+          authorization: "Bearer gateway-token",
+          "x-liveshare-owner-credential": credential,
+        },
+      },
+    );
+    expect(res.status).toBe(200);
+  }
+
+  it("owner читает политику своего шара (по умолчанию interactive)", async () => {
+    const shareId = "owner-policy-read";
+    await claimShare(shareId);
+    const res = await fetch(policyUrl(shareId), { headers: ownerHeaders() });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { shareId?: string; policy?: string };
+    expect(body.shareId).toBe(shareId);
+    expect(body.policy).toBe("interactive");
+  });
+
+  it("owner меняет политику, enforcement применяется, аудит записан", async () => {
+    const shareId = "owner-policy-write";
+    await claimShare(shareId);
+
+    const setRes = await fetch(policyUrl(shareId), {
+      method: "PUT",
+      headers: { ...ownerHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({ policy: "watch-only" }),
+    });
+    expect(setRes.status).toBe(200);
+    expect(((await setRes.json()) as { policy?: string }).policy).toBe(
+      "watch-only",
+    );
+
+    // повторное чтение отдаёт новое значение (источник истины — релей)
+    const readRes = await fetch(policyUrl(shareId), {
+      headers: ownerHeaders(),
+    });
+    expect(((await readRes.json()) as { policy?: string }).policy).toBe(
+      "watch-only",
+    );
+
+    // enforcement: интерактивный op дропается, кадр не форвардится (туннеля нет)
+    const rpcRes = await fetch(`${baseUrl}/__share/rpc?shareId=${shareId}`, {
+      method: "POST",
+      headers: {
+        cookie: `relay_viewer_session=${viewerCookie}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ op: "call", path: "/prompt", body: {} }),
+    });
+    expect(rpcRes.status).toBe(403);
+    expect(await rpcRes.json()).toEqual({ error: "watch_only_denied" });
+
+    // аудит с атрибуцией инициатора (owner)
+    const events = relay.stores.audit.listByShare(shareId);
+    const changed = events.find(
+      (event) => event["event"] === "share.policy.changed",
+    );
+    expect(changed).toBeDefined();
+    expect(changed?.["actor_key"]).toBe("alice");
+  });
+
+  it("owner возвращает политику обратно в interactive", async () => {
+    const shareId = "owner-policy-revert";
+    await claimShare(shareId);
+    await fetch(policyUrl(shareId), {
+      method: "PUT",
+      headers: { ...ownerHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({ policy: "watch-only" }),
+    });
+    const back = await fetch(policyUrl(shareId), {
+      method: "PUT",
+      headers: { ...ownerHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({ policy: "interactive" }),
+    });
+    expect(back.status).toBe(200);
+    const read = await fetch(policyUrl(shareId), { headers: ownerHeaders() });
+    expect(((await read.json()) as { policy?: string }).policy).toBe(
+      "interactive",
+    );
+  });
+
+  it("чужой owner не может менять политику (403)", async () => {
+    const shareId = "owner-policy-other";
+    // у mallory должен быть owner-рекорд: shares.owner_id — внешний ключ на owners
+    relay.stores.owners.upsert({
+      ownerId: "mallory",
+      subjectId: "mallory",
+      displayName: "Mallory",
+      providerId: "relay",
+      tenantId: "default",
+    });
+    relay.stores.shares.claim(shareId, "mallory", Date.now());
+    const res = await fetch(policyUrl(shareId), {
+      method: "PUT",
+      headers: { ...ownerHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({ policy: "watch-only" }),
+    });
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ error: "not-share-owner" });
+  });
+
+  it("без owner-credential — 401", async () => {
+    const res = await fetch(policyUrl("any-share"), {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ policy: "watch-only" }),
+    });
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ error: "owner-credential-required" });
+  });
+
+  it("невалидная политика — 400, неизвестный шар — 404", async () => {
+    const shareId = "owner-policy-invalid";
+    await claimShare(shareId);
+    const bad = await fetch(policyUrl(shareId), {
+      method: "PUT",
+      headers: { ...ownerHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({ policy: "read-only" }),
+    });
+    expect(bad.status).toBe(400);
+    expect(await bad.json()).toEqual({ error: "invalid-policy" });
+
+    const missing = await fetch(policyUrl("does-not-exist"), {
+      method: "PUT",
+      headers: { ...ownerHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({ policy: "watch-only" }),
+    });
+    expect(missing.status).toBe(404);
+  });
+});
+
 describe("owner login polling", () => {
   it("delivers the code only to the polling host and exchanges it once", async () => {
     const root = baseUrl + "/__liveshare/owner-";

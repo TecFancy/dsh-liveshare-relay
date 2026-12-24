@@ -194,6 +194,22 @@ dsh-liveshare-relay share set-policy <shareId> watch-only|interactive
 Refused frames are audited (`viewer.frame.denied`, type/user/share, no contents) and rate limited
 per viewer (`RELAY_DENIED_FRAME_MAX_ATTEMPTS` / `RELAY_DENIED_FRAME_WINDOW_MS`).
 
+### Owner policy API (owner-authenticated)
+
+A DSH-side plugin can read and change a share's policy without the admin token, authenticating with
+the same owner credential the host already holds. The endpoint lives next to the other owner routes
+and checks that the caller owns the share.
+
+| Method | Path | Body | Purpose |
+|---|---|---|---|
+| `GET` | `/__liveshare/share/policy?shareId=…` | — | Read the policy (`{shareId, policy, accessVersion}`) |
+| `PUT` | `/__liveshare/share/policy?shareId=…` | `{policy}` | Set the policy (`watch-only` / `interactive`) |
+
+Both require the `x-liveshare-owner-credential` header. A missing/expired/revoked credential is
+`401`, a share owned by another owner is `403`, an unknown share is `404`, a stopped/expired share
+is `410`, and an unknown policy value is `400`. Every change is audited as `share.policy.changed`
+with the owner as the actor. No static management token is used or required.
+
 ### User CLI
 
 ```sh

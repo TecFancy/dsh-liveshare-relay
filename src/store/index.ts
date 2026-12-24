@@ -452,6 +452,30 @@ export class ShareStore {
     return Number(result.changes) > 0;
   }
 
+  /**
+   * Сменить политику шара от имени owner.
+   *
+   * Владение проверяется атомарно в самом `UPDATE` (`WHERE share_id = ? AND owner_id = ?`),
+   * поэтому между «прочитали шар» и «записали политику» нельзя подменить владельца.
+   * Версию ACL увеличиваем, чтобы owner при следующем чтении увидел изменение.
+   * @param shareId - 分享 id。
+   * @param ownerId - вызывающий владелец; должен совпадать с `shares.owner_id`。
+   * @param policy - новая политика。
+   * @returns 是否更新了一个存在的、 принадлежащего этому owner шара。
+   */
+  setPolicyByOwner(
+    shareId: string,
+    ownerId: string,
+    policy: SharePolicy,
+  ): boolean {
+    const result = this.db
+      .prepare(
+        "UPDATE shares SET policy = ?, access_version = access_version + 1 WHERE share_id = ? AND owner_id = ?",
+      )
+      .run(policy, shareId, ownerId);
+    return Number(result.changes) > 0;
+  }
+
   /** 判断一个分享是否仍然可服务（未停止、未过期）。 */
   isServable(shareId: string, now: number): boolean {
     const share = this.get(shareId);
