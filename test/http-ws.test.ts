@@ -1758,6 +1758,26 @@ describe("owner 管理 политики share（owner-credential, без ста�
     });
     expect(missing.status).toBe(404);
   });
+
+  it("ACL-снимок /__liveshare/requests содержит policy (additive)", async () => {
+    const shareId = "owner-policy-acl";
+    const gatewayToken = "gateway-policy-acl";
+    await registerTunnel(shareId, gatewayToken);
+    const setRes = await fetch(policyUrl(shareId), {
+      method: "PUT",
+      headers: { ...ownerHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({ policy: "watch-only" }),
+    });
+    expect(setRes.status).toBe(200);
+    const res = await fetch(
+      `${baseUrl}/__liveshare/requests?shareId=${encodeURIComponent(shareId)}`,
+      { headers: { authorization: `Bearer ${gatewayToken}` } },
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { policy?: string; version?: number };
+    expect(body.policy).toBe("watch-only");
+    expect(typeof body.version).toBe("number");
+  });
 });
 
 describe("owner login polling", () => {

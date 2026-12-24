@@ -19,7 +19,7 @@ must fail closed rather than guess.
 | `code-replayed` | must be returned verbatim | `owner-http-routes.ts:262-268` |
 | `GET /__liveshare/owner-credential` | `{supported: true, ownerCredentialExpiresAt?}`; `supported` strictly boolean | `tunnel-supervision.ts:762-765` |
 | `POST /__liveshare/share/claim` | `{claimed: true, ownerCredentialExpiresAt?}`; `claimed` strictly boolean | `tunnel-supervision.ts:802-805` |
-| `GET /__liveshare/requests` | flat ACL object; owner merges `type: 'share-access-state'` | `relay-authority.ts:180-186` |
+| `GET /__liveshare/requests` | flat ACL object (`version`, `accessMode`, `allowedSubjectIds`, `sessionMode`, `policy`, `allowsFork?`, `expiresAt?`); owner merges `type: 'share-access-state'` | `relay-authority.ts:180-186` |
 | `DELETE /__liveshare/share` | 404 counts as success | `tunnel-supervision.ts:487-497` |
 | Stream idle TTL | `120_000` ms | `viewer-lifecycle.ts:32` |
 | `accessMode` runtime values | `open`, `selected` only; `approval` is retired and maps to `selected` | `owner-persistence.ts:254-255` |

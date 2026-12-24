@@ -201,12 +201,14 @@ function handleRequests(
     sendJson(res, 410, { error: "share-expired" });
     return;
   }
-  // 扁平 ACL 对象，不嵌套
+  // 扁平 ACL 对象，不嵌套。`policy` 是 additive 字段：owner-хост 用已有 маршрут
+  // 读取当前政治（与 owner-эндпоинтом `GET /__liveshare/share/policy` 同源）。
   sendJson(res, 200, {
     version: share.accessVersion,
     accessMode: share.accessMode,
     allowedSubjectIds: share.allowedSubjectIds,
     sessionMode: share.sessionMode,
+    policy: share.policy,
     ...(share.allowsFork ? { allowsFork: true } : {}),
     ...(share.expiresAt === undefined
       ? {}

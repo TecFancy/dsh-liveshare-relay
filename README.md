@@ -210,6 +210,9 @@ Both require the `x-liveshare-owner-credential` header. A missing/expired/revoke
 is `410`, and an unknown policy value is `400`. Every change is audited as `share.policy.changed`
 with the owner as the actor. No static management token is used or required.
 
+The flat ACL snapshot returned by `GET /__liveshare/requests` also carries the current `policy`
+(additive), so a host can read it through the route it already uses.
+
 ### User CLI
 
 ```sh
@@ -223,6 +226,7 @@ dsh-liveshare-relay user enable <id>
 dsh-liveshare-relay user import <path>
 dsh-liveshare-relay user export <path>
 dsh-liveshare-relay share set-policy <shareId> watch-only|interactive
+dsh-liveshare-relay share show-policy <shareId>
 ```
 
 When `--password` is omitted, a random password is generated and printed. The CLI refuses to remove

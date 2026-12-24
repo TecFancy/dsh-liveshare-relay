@@ -22,7 +22,7 @@ function fail(line: string): void {
 
 /**
  * Выполнить команду группы `share`.
- * @param command - подкоманда (сейчас только `set-policy`).
+ * @param command - подкоманда: `set-policy` (запись) или `show-policy` (чтение).
  * @param args - остальные аргументы.
  * @param stores - открытые хранилища.
  * @returns код выхода.
@@ -55,8 +55,26 @@ export async function runShareCommand(
       out(`share ${outcome.value.shareId} policy=${outcome.value.policy}`);
       return 0;
     }
+    case "show-policy": {
+      const shareId = args[0];
+      if (shareId === undefined) {
+        fail("usage: share show-policy <shareId>");
+        return 2;
+      }
+      const outcome = service.getSharePolicy(shareId);
+      if (!outcome.ok) {
+        fail(`error: ${outcome.error}`);
+        return 1;
+      }
+      out(
+        `share ${outcome.value.shareId} policy=${outcome.value.policy} accessVersion=${String(outcome.value.accessVersion)}`,
+      );
+      return 0;
+    }
     default:
-      fail("usage: share set-policy <shareId> watch-only|interactive");
+      fail(
+        "usage: share set-policy <shareId> watch-only|interactive | share show-policy <shareId>",
+      );
       return 2;
   }
 }

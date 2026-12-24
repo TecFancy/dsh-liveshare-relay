@@ -196,4 +196,18 @@ describe("runShareCommand", () => {
   it("без аргументов возвращает код 2 (usage)", async () => {
     expect(await runShareCommand("set-policy", [], stores)).toBe(2);
   });
+
+  it("show-policy читает политику шара", async () => {
+    await runShareCommand("set-policy", ["share-1", "watch-only"], stores);
+    expect(await runShareCommand("show-policy", ["share-1"], stores)).toBe(0);
+    expect(stores.shares.get("share-1")?.policy).toBe("watch-only");
+  });
+
+  it("show-policy на несуществующем шаре возвращает ошибку", async () => {
+    expect(await runShareCommand("show-policy", ["nope"], stores)).toBe(1);
+  });
+
+  it("show-policy без аргументов возвращает код 2 (usage)", async () => {
+    expect(await runShareCommand("show-policy", [], stores)).toBe(2);
+  });
 });

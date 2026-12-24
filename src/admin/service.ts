@@ -214,6 +214,28 @@ export class AdminService {
   }
 
   /**
+   * Прочитать политику шара (паритет с owner-эндпоинтом для CLI).
+   *
+   * Операция только читает, поэтому аудит не пишется. Возвращает `share-not-found`
+   * для неизвестного шара — та же семантика, что и у `setSharePolicy`.
+   * @param shareId - 分享 id.
+   * @returns Политика шара и версия ACL.
+   */
+  getSharePolicy(shareId: string): AdminOutcome<{
+    readonly shareId: string;
+    readonly policy: string;
+    readonly accessVersion: number;
+  }> {
+    const share = this.deps.shares.get(shareId);
+    if (share === undefined) return err("share-not-found");
+    return ok({
+      shareId,
+      policy: share.policy,
+      accessVersion: share.accessVersion,
+    });
+  }
+
+  /**
    * Проверить, не снимаем ли мы последнюю критичную роль.
    * @param user - текущее состояние пользователя.
    * @param nextRoles - будущий набор ролей.
