@@ -10,7 +10,7 @@ import { readJson, sendJson, BodyTooLargeError } from "../http/index.js";
 import type { TunnelManager } from "../owner/tunnel.js";
 import type { AuditStore } from "../store/index.js";
 import type { RateLimiter } from "../auth/rate-limit.js";
-import { isReadOnlyViewerOp } from "./policy.js";
+import { isReadOnlyViewerRequest } from "./policy.js";
 import type { ShareRpcActor } from "@deepseek-ai/dsh-experimental-liveshare-protocol";
 
 /** viewer RPC 的依赖。 */
@@ -87,7 +87,10 @@ export async function handleViewerRpc(
   // watch-only: интерактивные каналы дропаются **до** форварда — хост их вообще не
   // видит. Это не «переслать и пометить», а именно drop. Ответ — явная ошибка.
   // Проверяем до трекинга потоков, чтобы отклонённый call не трогал состояние стримов.
-  if (deps.watchOnly && !isReadOnlyViewerOp(op)) {
+  // `call` — это не только ввод: чтение сессий (`/api/session/list`, `/api/session/state`,
+  // …) идёт тем же op, поэтому решение принимает `isReadOnlyViewerRequest` по эндпоинту.
+  const path = typeof record["path"] === "string" ? record["path"] : "";
+  if (deps.watchOnly && !isReadOnlyViewerRequest(op, path)) {
     const now = deps.now();
     // Защита от флуда: серия отказов от одного зрителя блокируется на окно лимита.
     if (deps.denyLimiter.isBlocked(viewerKey, now)) {
@@ -101,7 +104,8 @@ export async function handleViewerRpc(
       shareId,
       actorKey: viewerKey,
       outcome: "denied",
-      detail: `op=${op}`,
+      // Только метаданные: имя op и путь вызова (без тела).
+      detail: op === "call" ? `op=call path=${path}` : `op=${op}`,
     });
     sendJson(res, 403, { error: "watch_only_denied" });
     return;

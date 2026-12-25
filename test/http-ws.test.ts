@@ -1488,7 +1488,7 @@ describe("watch-only 过滤（политика шара и роль пользо
       body: JSON.stringify(body),
     });
 
-  it("watch-only: call дропается с watch_only_denied, и хост его не получает", async () => {
+  it("watch-only: отправка промпта (call session/prompt) дропается с watch_only_denied, и хост его не получает", async () => {
     const shareId = "share-wo-deny";
     const frames: string[] = [];
     await registerTunnel(
@@ -1503,7 +1503,7 @@ describe("watch-only 过滤（политика шара и роль пользо
     );
     const res = await rpc(shareId, viewerCookie, {
       op: "call",
-      path: "/prompt",
+      path: "/api/session/prompt",
       body: {},
     });
     expect(res.status).toBe(403);
@@ -1511,6 +1511,66 @@ describe("watch-only 过滤（политика шара и роль пользо
     // 关键：кадр не переслан хосту (drop, а не «переслать и пометить»)
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(frames).toEqual([]);
+
+    // аудит: только метаданные (op и путь), без тела
+    const denied = relay.stores.audit
+      .listByShare(shareId)
+      .find((event) => event["event"] === "viewer.frame.denied");
+    expect(denied?.["detail"]).toBe("op=call path=/api/session/prompt");
+    expect(denied?.["outcome"]).toBe("denied");
+  });
+
+  it("watch-only: отмена хода (call session/cancel) тоже дропается", async () => {
+    const shareId = "share-wo-deny-cancel";
+    const frames: string[] = [];
+    await registerTunnel(
+      shareId,
+      "gateway-wo-deny-cancel",
+      undefined,
+      { policy: "watch-only" },
+      (frame) => {
+        frames.push(frame.body?.op ?? "");
+        return { status: 200, body: { ok: true } };
+      },
+    );
+    const res = await rpc(shareId, viewerCookie, {
+      op: "call",
+      path: "/api/session/cancel",
+      body: {},
+    });
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ error: "watch_only_denied" });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(frames).toEqual([]);
+  });
+
+  it("watch-only: чтение сессий через call (/api/session/list) проходит и доходит до хоста", async () => {
+    const shareId = "share-wo-read-call";
+    const frames: string[] = [];
+    await registerTunnel(
+      shareId,
+      "gateway-wo-read-call",
+      undefined,
+      { policy: "watch-only" },
+      (frame) => {
+        frames.push(`${frame.body?.op ?? ""} ${frame.body?.path ?? ""}`);
+        return { status: 200, body: { ok: true } };
+      },
+    );
+    for (const path of [
+      "/api/session/list",
+      "/api/session/state",
+      "/api/session/page",
+    ]) {
+      const res = await rpc(shareId, viewerCookie, {
+        op: "call",
+        path,
+        body: {},
+      });
+      expect(res.status).toBe(200);
+    }
+    expect(frames).toContain("call /api/session/list");
+    expect(frames).toContain("call /api/session/page");
   });
 
   it("watch-only: чтение потока (stream-open) проходит", async () => {
@@ -1548,13 +1608,13 @@ describe("watch-only 过滤（политика шара и роль пользо
     );
     const res = await rpc(shareId, viewerCookie, {
       op: "call",
-      path: "/prompt",
+      path: "/api/session/prompt",
       body: {},
     });
     expect(res.status).toBe(200);
   });
 
-  it("роль watch-only: call дропается даже на interactive-шаре", async () => {
+  it("роль watch-only: отправка промпта дропается даже на interactive-шаре", async () => {
     const shareId = "share-role-wo";
     await registerTunnel(
       shareId,
@@ -1568,11 +1628,31 @@ describe("watch-only 过滤（политика шара и роль пользо
     );
     const res = await rpc(shareId, carolViewerCookie, {
       op: "call",
-      path: "/prompt",
+      path: "/api/session/prompt",
       body: {},
     });
     expect(res.status).toBe(403);
     expect(await res.json()).toEqual({ error: "watch_only_denied" });
+  });
+
+  it("роль watch-only: чтение сессий через call проходит", async () => {
+    const shareId = "share-role-wo-read-call";
+    await registerTunnel(
+      shareId,
+      "gateway-role-wo-read-call",
+      undefined,
+      undefined,
+      () => ({
+        status: 200,
+        body: { ok: true },
+      }),
+    );
+    const res = await rpc(shareId, carolViewerCookie, {
+      op: "call",
+      path: "/api/session/list",
+      body: {},
+    });
+    expect(res.status).toBe(200);
   });
 
   it("роль watch-only: чтение потока проходит", async () => {
@@ -1610,7 +1690,7 @@ describe("watch-only 过滤（политика шара и роль пользо
     );
     const res = await rpc(shareId, viewerCookie, {
       op: "call",
-      path: "/prompt",
+      path: "/api/session/prompt",
       body: {},
     });
     expect(res.status).toBe(200);
@@ -1705,7 +1785,7 @@ describe("owner 管理 политики share（owner-credential, без ста�
         cookie: `relay_viewer_session=${viewerCookie}`,
         "content-type": "application/json",
       },
-      body: JSON.stringify({ op: "call", path: "/prompt", body: {} }),
+      body: JSON.stringify({ op: "call", path: "/api/session/prompt", body: {} }),
     });
     expect(rpcRes.status).toBe(403);
     expect(await rpcRes.json()).toEqual({ error: "watch_only_denied" });

@@ -8,62 +8,83 @@ relay must fail closed rather than guess.
 
 ## Why this matters
 
-`watch-only` (share policy) and the `watch-only` role must block prompt/tool actions without
-breaking the ability to *watch*. The relay does not parse tool traffic — it forwards opaque
-RPC ops — so the filter works on the **op name**, not on wire frames. This table is the single
-source of truth for that classification (see [`src/viewer/policy.ts`](../src/viewer/policy.ts:1)).
+`watch-only` (share policy) and the `watch-only` role must block prompt/interactive actions
+without breaking the ability to *watch*. The relay does not parse tool traffic — it forwards
+opaque RPC ops — so the filter works on the **op name** and, for `call`, on the **call endpoint**
+(`path`). This table is the single source of truth for that classification (see
+[`src/viewer/policy.ts`](../src/viewer/policy.ts:1)).
 
 ## Viewer → host ops (the relay's own abstraction)
 
 The viewer client talks to the relay over `POST /__share/rpc` with one of a small set of ops.
-The relay only reads `op` (and `id` for streams); `body`/`payload`/`path` are forwarded verbatim
-([`buildForwardedBody()`](../src/viewer/rpc.ts:151)).
+The relay reads `op` (and `id` for streams) for routing and, for `call`, the `path` for the
+read/interactive decision; `body`/`payload` are forwarded verbatim
+([`buildForwardedBody()`](../src/viewer/rpc.ts:203)).
 
 | Op | Direction | Purpose | Allowed in `watch-only`? | What blocking does |
 |---|---|---|---|---|
 | `stream-open` | viewer → host | Open an output stream (read session output) | **yes** | — (would break viewing) |
 | `stream-next` | viewer → host | Poll the next chunk of a stream | **yes** | — (would break viewing) |
 | `stream-cancel` | viewer → host | Close a stream the viewer opened | **yes** | — (would leak owner-side streams) |
-| `call` | viewer → host | Invoke an RPC (submit prompt, run tools, other writes) | **no** | Dropped before forward; viewer gets `403 {error:"watch_only_denied"}`; the host never sees the frame |
+| `call` → read endpoint | viewer → host | Read-only RPC: `session/list`, `session/state`, `session/page`, `session/events`, `commands/list`, page-origin `/api/present.host` and `/open-in-app/apps` | **yes** | — (would break viewing: the session list stays empty) |
+| `call` → interactive endpoint | viewer → host | `session/prompt`, `session/cancel` (the session-input endpoints) | **no** | Dropped before forward; viewer gets `403 {error:"watch_only_denied"}`; the host never sees the frame |
 | `asset` | viewer → host | Fetch page assets (served via `page.ts`, not this handler) | yes (separate path) | — |
 
 Only `call`/`stream-open`/`stream-next`/`stream-cancel` reach
-[`handleViewerRpc()`](../src/viewer/rpc.ts:38); `asset` is fetched by
+[`handleViewerRpc()`](../src/viewer/rpc.ts:56); `asset` is fetched by
 [`viewer/page.ts`](../src/viewer/page.ts:1) directly.
 
 ## How this was verified
 
 | Claim | Evidence |
 |---|---|
-| The relay's viewer RPC surface is exactly `call`, `stream-open`, `stream-next`, `stream-cancel` | [`SUPPORTED_OPS`](../src/viewer/rpc.ts:22) + [`handleViewerRpc()`](../src/viewer/rpc.ts:38) |
-| Reads are stream ops and are separate from `call` | `stream-*` handling in [`handleViewerRpc()`](../src/viewer/rpc.ts:38); the stream tracker only ever sees `stream-*` ([`StreamTracker`](../src/viewer/streams.ts:40)) |
-| `watch-only` drops `call` and lets `stream-open` through, without forwarding the dropped frame | integration tests in [`test/http-ws.test.ts`](../test/http-ws.test.ts:1) (`watch-only 过滤` block) |
+| The relay's viewer RPC surface is exactly `call`, `stream-open`, `stream-next`, `stream-cancel` | [`SUPPORTED_OPS`](../src/viewer/rpc.ts:35) + [`handleViewerRpc()`](../src/viewer/rpc.ts:56) |
+| Viewing (session list/state/page/events) travels over `call`, not over `stream-*` | viewer carrier `installViewerCarrier()` in `@deepseek-ai/dsh-experimental-liveshare-protocol`: every page-side connection call becomes `{op:"call", path:"/api/<namespace>/<method>", body}`, only subscriptions become `stream-open`; host side `answerCall()` in `@deepseek-ai/dsh-experimental-liveshare` derives the endpoint as `pathname.slice("/api/".length)` |
+| `session/prompt` and `session/cancel` are the session-input endpoints | `VIEWER_ENDPOINT_CLASSES` in `@deepseek-ai/dsh-experimental-liveshare` (class `reader-session-input`); the viewer client calls `ctx.remoteAccess.source("session", id, "session/prompt")` |
+| Dropping every `call` breaks viewing | reproduced on the live stand (relay 0.1.1 + DSH 0.3.0-rc.4): with the share in `watch-only` the viewer page listed no sessions at all, because the session list is a `call` |
+| `watch-only` drops the session-input `call`, lets reads and `stream-open` through, without forwarding the dropped frame | integration tests in [`test/http-ws.test.ts`](../test/http-ws.test.ts:1) (`watch-only 过滤` block) |
 | The classification logic itself | unit tests in [`test/policy.test.ts`](../test/policy.test.ts:1) |
 
-## Assumption (must be confirmed on a live DSH 0.3.0 stand)
+## Verified on a live DSH stand (0.3.0-rc.4)
 
-**Reading does not use `call`.** The classification above assumes the read path is entirely
-`asset` + `stream-*`, so denying every `call` in `watch-only` cannot break viewing.
+Reading **does** use `call`. Classification is therefore per endpoint, not per op:
 
-If a live stand shows that some `call` paths are pure reads (e.g. a status/heartbeat query),
-then denying all `call` would over-block. The fix is localized: either add those `call` paths
-to an allowlist, or move the rule to `call.path` classification in
-[`src/viewer/policy.ts`](../src/viewer/policy.ts:1). This is the only place to change.
+- `call.path` is `/api/<namespace>/<method>`;
+  [`callEndpointOf()`](../src/viewer/policy.ts:77) strips the query string and the `/api/`
+  prefix (`/api/session/prompt` → `session/prompt`).
+- Only the session-input endpoints (`session/prompt`, `session/cancel`) are dropped in
+  `watch-only`; every other `call` — the session list/state/page reads and the page-origin
+  `/api/present.host` and `/open-in-app/apps` routes included — is forwarded.
+- Unknown ops and `asset` stay fail-closed (not read-only).
 
-Verification steps for the stand (metadata only, never contents):
+Other viewer-reachable endpoints (`session/fork`, `session/rename`, `userQuestions/answer`,
+`fileUploads/upload`, …) are **not** filtered by the relay: the host already gates them
+(`fork` capability, rename only of the viewer's own child fork, `share-viewer` ACL on
+owner-only endpoints), and a relay rule would have to track a growing table of DSH endpoints.
+To change the blocked set, edit `INTERACTIVE_VIEWER_CALL_ENDPOINTS` in
+[`src/viewer/policy.ts`](../src/viewer/policy.ts:59).
 
-1. Log `op` and, for `call`, `path` for viewer → host RPC in each scenario: page load, reading
-   output, submitting a prompt, heartbeat/subscription.
-2. Confirm the prompt path is `call` and that page load / reading use `asset` + `stream-*`.
-3. If any read uses `call`, extend the allowlist and re-run the watch-only integration tests.
+Matching is lexical and normalised (query and extra slashes are stripped), so
+`/api/session/prompt/` and `/api//session/prompt` are dropped as well — there is no spelling
+the relay lets through that the host would still treat as a prompt.
+
+Re-check on a stand (metadata only, never contents):
+
+1. Enable `RELAY_LOG_ENABLED=true` or read the `viewer.frame.denied` audit rows (`detail` is
+   `op=call path=/api/session/prompt`); confirm the denied paths are prompt/cancel only.
+2. With the share in `watch-only`, the session list and output are visible, and submitting a
+   prompt answers `403 {"error":"watch_only_denied"}`.
+3. If DSH adds another session-input endpoint, extend `INTERACTIVE_VIEWER_CALL_ENDPOINTS` and
+   re-run the watch-only integration tests.
 
 ## Relationship to DSH `sessionMode`
 
 DSH registers a `sessionMode` of `view` or `write`. This is **not** `watch-only`:
 
 - `sessionMode: view` is a DSH-side tier the client uses to hide the composer. A viewer can
-  still POST `call` to `/__share/rpc` directly; the relay would forward it if not for the policy.
-- `watch-only` is a relay policy that actually drops interactive ops.
+  still POST `call` with `/api/session/prompt` to `/__share/rpc` directly; the relay would
+  forward it if not for the policy.
+- `watch-only` is a relay policy that actually drops the session-input calls.
 
 The two are independent: the relay stores its own `policy` on the share and never derives one
 from the other. See [`src/viewer/policy.ts`](../src/viewer/policy.ts:1) and the `policy` column in
