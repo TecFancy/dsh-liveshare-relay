@@ -66,6 +66,96 @@ function authenticateOwner(credential: string, deps: OwnerEndpointDeps): string 
 }
 
 /**
+ * DSH 0.3.0-rc.5 的 owner 登录轮询表：state -> { code, instanceKey, expiresAt }。
+ *
+ * 旧版 DSH 用授权完成页的 `window.opener.postMessage` 把授权码交回；0.3.0-rc.5 起改为
+ * 由 Host 轮询 `POST /__liveshare/owner-login-poll` 取码（授权页以 `noopener` 打开，
+ * 已经没有 opener 可发消息）。
+ */
+const issuedLoginPolls = new Map<string, { code: string; instanceKey: string; expiresAt: number }>();
+
+/**
+ * 处理 `POST /__liveshare/owner-login-poll`：DSH Host 收集授权码。
+ *
+ * 请求体：`{state, instanceKey}`
+ * 响应：`{status: 'pending'}`、`{status: 'expired'}` 或 `{status: 'issued', code}`
+ */
+async function handleLoginPoll(req: IncomingMessage, res: ServerResponse, deps: OwnerEndpointDeps): Promise<void> {
+  let body: unknown;
+  try {
+    body = await readJson(req, deps.maxBodyBytes);
+  } catch {
+    sendJson(res, 400, { error: 'invalid-request' });
+    return;
+  }
+  if (typeof body !== 'object' || body === null) {
+    sendJson(res, 400, { error: 'invalid-request' });
+    return;
+  }
+  const record = body as Record<string, unknown>;
+  const state = typeof record['state'] === 'string' ? record['state'] : '';
+  const instanceKey = typeof record['instanceKey'] === 'string' ? record['instanceKey'] : '';
+  if (state === '' || instanceKey === '') {
+    sendJson(res, 400, { error: 'invalid-request' });
+    return;
+  }
+  const issued = issuedLoginPolls.get(state);
+  if (issued === undefined || !safeEqual(issued.instanceKey, instanceKey)) {
+    sendJson(res, 200, { status: 'pending' });
+    return;
+  }
+  if (deps.now() >= issued.expiresAt) {
+    issuedLoginPolls.delete(state);
+    sendJson(res, 200, { status: 'expired' });
+    return;
+  }
+  sendJson(res, 200, { status: 'issued', code: issued.code });
+}
+
+/**
+ * 处理 `POST /__liveshare/owner-registration-check`：DSH 发布分享前询问 Relay 是否接受注册。
+ *
+ * 请求带 `x-liveshare-owner-credential` 头，请求体 `{sessionId, gatewayTokenDigest, accessMode}`。
+ * 响应 `{ok: true}`，或 `{ok: false, code}`；拒绝码须与 owner 侧常量一致：
+ * `owner credential required`、`owner credential invalid`、`gateway authentication required`。
+ */
+async function handleRegistrationCheck(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: OwnerEndpointDeps,
+): Promise<void> {
+  let body: unknown;
+  try {
+    body = await readJson(req, deps.maxBodyBytes);
+  } catch {
+    sendJson(res, 400, { ok: false, code: 'bad-request' });
+    return;
+  }
+  if (typeof body !== 'object' || body === null) {
+    sendJson(res, 400, { ok: false, code: 'bad-request' });
+    return;
+  }
+  const record = body as Record<string, unknown>;
+  const sessionId = typeof record['sessionId'] === 'string' ? record['sessionId'] : '';
+  const digest = typeof record['gatewayTokenDigest'] === 'string' ? record['gatewayTokenDigest'] : '';
+  const accessMode = record['accessMode'];
+  if (sessionId === '' || digest === '' || typeof accessMode !== 'string') {
+    sendJson(res, 400, { ok: false, code: 'bad-request' });
+    return;
+  }
+  const credential = ownerCredentialOf(req);
+  const ownerId = authenticateOwner(credential, deps);
+  if (ownerId === undefined) {
+    sendJson(res, 200, {
+      ok: false,
+      code: credential === '' ? 'owner credential required' : 'owner credential invalid',
+    });
+    return;
+  }
+  sendJson(res, 200, { ok: true });
+}
+
+/**
  * 处理 `GET /__liveshare/owner-credential`：探测凭据支持。
  *
  * owner 用 `body.supported === true` 严格比较，所以必须返回布尔 true。
@@ -120,6 +210,10 @@ async function handleCredentialRedeem(
     // `code-replayed` 必须原样返回，owner 据此区分重放和一般失败
     sendJson(res, 400, { error: result.error });
     return;
+  }
+  // 授权码已被兑换成凭据：清掉轮询表里对应的记录（等价于「直到兑换用掉该码」）。
+  for (const [state, issued] of issuedLoginPolls) {
+    if (issued.code === code) issuedLoginPolls.delete(state);
   }
   sendJson(res, 200, { credential: result.credential });
 }
@@ -319,6 +413,7 @@ async function handleAuthorizeSubmit(
   }
 
   const issued = deps.authService.issueCode(sessionOwnerId, challenge, instance, deps.now());
+  issuedLoginPolls.set(state, { code: issued.code, instanceKey: instance, expiresAt: issued.expiresAt });
   sendHtml(res, 200, renderAuthorizeComplete({ state, code: issued.code, origin }));
 }
 
@@ -439,6 +534,24 @@ export async function routeOwnerEndpoint(
       return true;
     }
     sendText(res, 405, 'method not allowed');
+    return true;
+  }
+
+  if (path === '/__liveshare/owner-registration-check') {
+    if (method !== 'POST') {
+      sendText(res, 405, 'method not allowed');
+      return true;
+    }
+    await handleRegistrationCheck(req, res, deps);
+    return true;
+  }
+
+  if (path === '/__liveshare/owner-login-poll') {
+    if (method !== 'POST') {
+      sendText(res, 405, 'method not allowed');
+      return true;
+    }
+    await handleLoginPoll(req, res, deps);
     return true;
   }
 

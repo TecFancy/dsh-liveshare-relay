@@ -222,6 +222,8 @@ ones still unverified.
 
 - LiveShare wire protocol version **1**.
 - Developed and verified against DSH `0.2.2-rc.5` (viewer client and owner host).
+- Owner login poll (`/__liveshare/owner-login-poll`) and registration check
+  (`/__liveshare/owner-registration-check`) added and verified against DSH `0.3.0-rc.5`.
 - The relay needs no code from DSH itself; keep the protocol dependency reasonably close to the
   owner's version and rebuild when DSH changes the LiveShare contract.
 
