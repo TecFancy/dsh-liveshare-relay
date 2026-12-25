@@ -1,11 +1,13 @@
 /**
  * Тесты текстов «политики доступа к сеансу» и скрипта баннера.
  *
- * Здесь ловим две вещи, которые легко сломать незаметно:
+ * Здесь ловим три вещи, которые легко сломать незаметно:
  * 1) форму кода отказа — carrier принимает `code` только по своему `codeShaped`,
  *    иначе зритель снова увидит «Relay answered HTTP 403»;
  * 2) экранирование при вставке скрипта в `<head>` — `</script>` в данных не должен
- *    закрывать тег (иначе это XSS на зрительской странице).
+ *    закрывать тег (иначе это XSS на зрительской странице);
+ * 3) цвета баннера — только существующие токены DSH с системным fallback, иначе
+ *    в тёмной теме получается белый текст на белой плашке (см. план 11).
  */
 
 import { describe, expect, it } from "vitest";
@@ -140,6 +142,28 @@ describe("viewerPolicyNoticeScript", () => {
     expect(script).not.toContain("</script");
     expect(script).not.toContain("<script");
     expect(script).toContain("\\u003c/script>");
+  });
+
+  it("цвета — парой токенов DSH с системным fallback (тёмная тема читаема)", () => {
+    const script = scriptOf("share-1", true, "watch-only");
+    expect(script).toContain("var(--dsw-alias-bg-layer-2, Canvas)");
+    expect(script).toContain("var(--dsw-alias-label-primary, CanvasText)");
+    expect(script).toContain("var(--dsw-alias-border-l2, CanvasText)");
+    // Используются ровно эти три токена — все они есть в design-platform.css.
+    // Токена для «приподнятого» фона (--dsw-alias-bg-elevated) в палитре нет:
+    // фон падал в #fff, а label-primary в тёмной теме светлый — белое на белом.
+    const used = Array.from(
+      new Set(script.match(/var\(--dsw-alias-[a-z0-9-]+/gu) ?? []),
+    ).sort();
+    expect(used).toEqual([
+      "var(--dsw-alias-bg-layer-2",
+      "var(--dsw-alias-border-l2",
+      "var(--dsw-alias-label-primary",
+    ]);
+    expect(script).not.toContain("--dsw-alias-bg-elevated");
+    // Инлайновых hex-цветов в фоне баннера быть не должно: иначе тема
+    // перестанет переключаться без перезагрузки.
+    expect(script).not.toMatch(/background[^;]*#[0-9a-f]{3,6}/i);
   });
 });
 

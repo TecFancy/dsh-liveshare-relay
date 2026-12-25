@@ -9,6 +9,15 @@
  *
  * Скрипт самодостаточный (никаких импортов и сборки в браузере) и весь обёрнут в
  * `try { … } catch {}` — сломанный баннер не должен ронять зрительскую страницу.
+ *
+ * Цвета плашки — токены DSH из той же пары, что у баннера `#liveshare-viewer-status`:
+ * `--dsw-alias-bg-layer-2` / `--dsw-alias-label-primary` / `--dsw-alias-border-l2`
+ * с системными fallback `Canvas` / `CanvasText`. Тёмная палитра DSH включается
+ * атрибутом `body[data-ds-dark-theme]` (`dsh-client-ui-theme/src/styles/design-platform.css`),
+ * поэтому цвета меняются без перезагрузки и без детекта темы в скрипте. Раньше фон
+ * задавался токеном `--dsw-alias-bg-elevated`, которого в палитре нет: `var()` падал
+ * в `#fff`, а `--dsw-alias-label-primary` в тёмной теме светлый — выходило белое на
+ * белом.
  */
 
 import type { SharePolicy } from '../store/index.js';
@@ -147,9 +156,14 @@ export function viewerPolicyNoticeScript(
         el.style.font = '13px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif';
         el.style.textAlign = 'center';
         el.style.pointerEvents = 'none';
-        el.style.background = 'var(--dsw-alias-bg-elevated, #ffffff)';
-        el.style.color = 'var(--dsw-alias-label-primary, #111111)';
-        el.style.border = '1px solid var(--dsw-alias-border-l2, #dddddd)';
+        // Цвета — та же пара токенов, что у баннера DSH #liveshare-viewer-status:
+        // светлые значения в body{}, тёмные — в body[data-ds-dark-theme]{}
+        // (dsh-client-ui-theme design-platform.css). Fallback — системные
+        // Canvas/CanvasText: они следуют за :root{color-scheme}, который DSH ставит
+        // по активной теме, поэтому баннер читаем и без таблицы токенов.
+        el.style.background = 'var(--dsw-alias-bg-layer-2, Canvas)';
+        el.style.color = 'var(--dsw-alias-label-primary, CanvasText)';
+        el.style.border = '1px solid var(--dsw-alias-border-l2, CanvasText)';
         el.style.boxShadow = '0 4px 16px rgba(0, 0, 0, 0.12)';
         document.body.appendChild(el);
       }

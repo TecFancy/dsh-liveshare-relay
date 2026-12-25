@@ -222,9 +222,12 @@ DSH does not know about the relay policy, so the relay surfaces it on its own su
   one is visible: “This session's access policy is “View only”…”, «Действует политика доступа к
   сеансу «Только просмотр»…», 当前会话的访问策略为「仅限查看」… (the language follows the page's
   `<html lang>`). It re-reads the context on `focus` / `visibilitychange`, so flipping the policy
-  back to `interactive` removes the banner without a reload. The composer itself is **not**
-  disabled: DSH's `ctx.conversation.blocks` registry has one slot per session and DSH's own viewer
-  plugin overwrites it on every publish.
+  back to `interactive` removes the banner without a reload. Its colors use the same DSH platform
+  tokens as DSH's own banner (`--dsw-alias-bg-layer-2` / `--dsw-alias-label-primary` /
+  `--dsw-alias-border-l2`, with `Canvas` / `CanvasText` system-color fallbacks), so it stays
+  readable in the light and dark DSH themes and recolors on a theme switch without a reload. The
+  composer itself is **not** disabled: DSH's `ctx.conversation.blocks` registry has one slot per
+  session and DSH's own viewer plugin overwrites it on every publish.
 - A viewer who sends anyway gets the localized refusal message described above.
 - `GET /` badges `watch-only` shares (`Только просмотр` / `View only` / `仅限查看`, chosen from
   `Accept-Language`, falling back to Chinese) with a tooltip explaining the effect.

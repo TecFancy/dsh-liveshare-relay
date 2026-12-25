@@ -86,6 +86,7 @@ installed:
 | Scenario | Expected |
 |---|---|
 | Share policy `watch-only`, viewer page loaded | notice banner `#liveshare-policy-notice` shows «Действует политика доступа к сеансу «Только просмотр»…» (language from `<html lang>`), no overlap with `#liveshare-viewer-status` |
+| Same page, DSH appearance = Dark | banner is readable: light text on a dark surface (`rgb(44, 44, 46)` / `rgb(249, 250, 251)`, border `rgba(255, 255, 255, 0.12)`); switching Light ↔ Dark while the banner is visible recolors it without a reload |
 | Same page, composer left active | session list and output keep updating; streams stay alive |
 | Submitting a prompt in `watch-only` | toast shows «Действует политика доступа к сеансу «Только просмотр»: сообщение не отправлено. (liveshare/watch-only-denied)»; the draft is kept; the host never receives the frame |
 | Policy flipped back to `interactive`, then focus/visibilitychange on the viewer tab | banner disappears, sending works again, no reload |
