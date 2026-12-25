@@ -16,6 +16,12 @@ import { loadConfig } from "../src/config/index.js";
 import { hashPassword } from "../src/auth/users.js";
 import { issueCredential } from "../src/auth/credential.js";
 import { hashToken } from "../src/store/index.js";
+import {
+  denyTexts,
+  directoryPolicyTexts,
+  VIEWER_POLICY_NOTICE_ID,
+  WATCH_ONLY_DENIED_CODE,
+} from "../src/viewer/messages.js";
 
 let relay: Relay;
 let baseUrl: string;
@@ -611,6 +617,54 @@ describe("viewer context（GET /__liveshare/context）", () => {
     expect(body.viewer).toEqual({ subjectId: "bob", displayName: "Bob" });
   });
 
+  it("политика watch-only: capabilities.watchOnly=true и policy=watch-only (страница предупредит заранее)", async () => {
+    const shareId = "share-context-watch-only";
+    await registerTunnel(shareId, "gateway-context-watch-only", undefined, {
+      policy: "watch-only",
+    });
+    const res = await fetch(
+      `${baseUrl}/__liveshare/context?shareId=${shareId}`,
+      { headers: viewerHeaders() },
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      capabilities?: Record<string, unknown>;
+    };
+    expect(body.capabilities?.["policy"]).toBe("watch-only");
+    expect(body.capabilities?.["watchOnly"]).toBe(true);
+  });
+
+  it("роль watch-only на интерактивном шаре: policy=interactive, но watchOnly=true", async () => {
+    const shareId = "share-context-role-watch-only";
+    await registerTunnel(shareId, "gateway-context-role-watch-only");
+    const res = await fetch(
+      `${baseUrl}/__liveshare/context?shareId=${shareId}`,
+      { headers: { cookie: `relay_viewer_session=${carolViewerCookie}` } },
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      capabilities?: Record<string, unknown>;
+    };
+    // Политика шара остаётся интерактивной — тексты для зрителя будут про учётную запись
+    expect(body.capabilities?.["policy"]).toBe("interactive");
+    expect(body.capabilities?.["watchOnly"]).toBe(true);
+  });
+
+  it("интерактивный шар и обычный зритель: watchOnly=false", async () => {
+    const shareId = "share-context-watch-only-false";
+    await registerTunnel(shareId, "gateway-context-watch-only-false");
+    const res = await fetch(
+      `${baseUrl}/__liveshare/context?shareId=${shareId}`,
+      { headers: viewerHeaders() },
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      capabilities?: Record<string, unknown>;
+    };
+    expect(body.capabilities?.["policy"]).toBe("interactive");
+    expect(body.capabilities?.["watchOnly"]).toBe(false);
+  });
+
   it("已停止的分享返回 200 + sessionModeReason=share-stopped（客户端只认这个）", async () => {
     const shareId = "share-context-stopped";
     const gatewayToken = "gateway-context-stopped";
@@ -1088,6 +1142,30 @@ describe("分享目录与 health", () => {
     expect(await afterStop.text()).not.toContain(shareId);
   });
 
+  it("каталог помечает watch-only share бейджем «Только просмотр» (язык по Accept-Language)", async () => {
+    const shareId = "share-directory-watch-only";
+    await registerTunnel(shareId, "gateway-directory-watch-only", undefined, {
+      sessionTitle: "只读分享",
+      ownerDisplayName: "Alice",
+      policy: "watch-only",
+    });
+    const raw = await fetch(`${baseUrl}/`, {
+      headers: { cookie: `relay_viewer_session=${aliceViewerCookie}` },
+    });
+    const html = await raw.text();
+    expect(html).toContain(`/?shareId=${shareId}`);
+    // Без Accept-Language страница остаётся китайской (она сама lang="zh-CN")
+    expect(html).toContain(directoryPolicyTexts("zh").badge);
+
+    const ru = await fetch(`${baseUrl}/`, {
+      headers: {
+        cookie: `relay_viewer_session=${aliceViewerCookie}`,
+        "accept-language": "ru-RU,ru;q=0.9,en;q=0.8",
+      },
+    });
+    expect(await ru.text()).toContain(directoryPolicyTexts("ru").badge);
+  });
+
   it("目录过滤探测分享（sessionTitle 等于 sessionId 的 test-* 记录）", async () => {
     const probeId = "test-directory-probe";
     await registerTunnel(probeId, "gateway-directory-probe", undefined, {
@@ -1507,7 +1585,15 @@ describe("watch-only 过滤（политика шара и роль пользо
       body: {},
     });
     expect(res.status).toBe(403);
-    expect(await res.json()).toEqual({ error: "watch_only_denied" });
+    // Форма ошибки, которую понимает carrier: `error.code` проходит его `codeShaped`,
+    // `error.message` показывается в тосте вместо «Relay answered HTTP 403».
+    // Без `Accept-Language` (undici шлёт `*`) — английский текст.
+    expect(await res.json()).toEqual({
+      error: {
+        code: WATCH_ONLY_DENIED_CODE,
+        message: denyTexts("en").policy,
+      },
+    });
     // 关键：кадр не переслан хосту (drop, а не «переслать и пометить»)
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(frames).toEqual([]);
@@ -1539,7 +1625,12 @@ describe("watch-only 过滤（политика шара и роль пользо
       body: {},
     });
     expect(res.status).toBe(403);
-    expect(await res.json()).toEqual({ error: "watch_only_denied" });
+    expect(await res.json()).toEqual({
+      error: {
+        code: WATCH_ONLY_DENIED_CODE,
+        message: denyTexts("en").policy,
+      },
+    });
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(frames).toEqual([]);
   });
@@ -1632,7 +1723,41 @@ describe("watch-only 过滤（политика шара и роль пользо
       body: {},
     });
     expect(res.status).toBe(403);
-    expect(await res.json()).toEqual({ error: "watch_only_denied" });
+    // Роль без canInteract: текст про учётную запись, а не про политику шара.
+    expect(await res.json()).toEqual({
+      error: {
+        code: WATCH_ONLY_DENIED_CODE,
+        message: denyTexts("en").account,
+      },
+    });
+  });
+
+  it("язык отказа выбирается по Accept-Language (ru/zh)", async () => {
+    const shareId = "share-wo-deny-locale";
+    await registerTunnel(shareId, "gateway-wo-deny-locale", undefined, {
+      policy: "watch-only",
+    });
+    for (const [header, locale] of [
+      ["ru-RU,ru;q=0.9,en;q=0.8", "ru"],
+      ["zh-CN,zh;q=0.9", "zh"],
+    ] as const) {
+      const res = await fetch(`${baseUrl}/__share/rpc?shareId=${shareId}`, {
+        method: "POST",
+        headers: {
+          cookie: `relay_viewer_session=${viewerCookie}`,
+          "content-type": "application/json",
+          "accept-language": header,
+        },
+        body: JSON.stringify({ op: "call", path: "/api/session/prompt", body: {} }),
+      });
+      expect(res.status).toBe(403);
+      expect(await res.json()).toEqual({
+        error: {
+          code: WATCH_ONLY_DENIED_CODE,
+          message: denyTexts(locale).policy,
+        },
+      });
+    }
   });
 
   it("роль watch-only: чтение сессий через call проходит", async () => {
@@ -1694,6 +1819,88 @@ describe("watch-only 过滤（политика шара и роль пользо
       body: {},
     });
     expect(res.status).toBe(200);
+  });
+});
+
+/**
+ * Баннер «политика доступа к сеансу» на зрительской странице.
+ *
+ * Релей не рисует UI: он вклеивает в `<head>` второй скрипт, который читает
+ * `capabilities.watchOnly` из `/__liveshare/context`. Здесь проверяем, что скрипт
+ * действительно попадает в страницу с правильными стартовыми флагами и что carrier
+ * остаётся первым (иначе shell-бандл не найдёт `__DSH_TRANSPORT__`).
+ */
+describe("баннер политики доступа к сеансу на viewer-странице", () => {
+  const pageAnswer =
+    (html: string) =>
+    (path: string): { status: number; body: unknown } =>
+      path === ""
+        ? {
+            status: 200,
+            body: {
+              contentType: "text/html; charset=utf-8",
+              base64: Buffer.from(html).toString("base64"),
+            },
+          }
+        : { status: 404, body: { error: "asset-not-found" } };
+
+  const viewerHeaders = (): Record<string, string> => ({
+    cookie: `relay_viewer_session=${viewerCookie}`,
+  });
+
+  it("watch-only: в страницу попадает скрипт баннера с watchOnly=true и policy=watch-only", async () => {
+    const shareId = "share-page-watch-only";
+    await registerTunnel(
+      shareId,
+      "gateway-page-watch-only",
+      pageAnswer("<html><head></head><body>viewer</body></html>"),
+      { policy: "watch-only" },
+    );
+    const res = await fetch(`${baseUrl}/?shareId=${shareId}`, {
+      headers: viewerHeaders(),
+    });
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain(VIEWER_POLICY_NOTICE_ID);
+    expect(html).toContain('"watchOnly":true');
+    expect(html).toContain('"policy":"watch-only"');
+    // carrier идёт первым: shell-бандл должен увидеть __DSH_TRANSPORT__
+    const carrierAt = html.indexOf("__DSH_TRANSPORT__");
+    expect(carrierAt).toBeGreaterThan(-1);
+    expect(carrierAt).toBeLessThan(html.indexOf(VIEWER_POLICY_NOTICE_ID));
+  });
+
+  it("интерактивный шар: стартовые флаги watchOnly=false", async () => {
+    const shareId = "share-page-interactive";
+    await registerTunnel(
+      shareId,
+      "gateway-page-interactive",
+      pageAnswer("<html><head></head><body>viewer</body></html>"),
+    );
+    const res = await fetch(`${baseUrl}/?shareId=${shareId}`, {
+      headers: viewerHeaders(),
+    });
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain(VIEWER_POLICY_NOTICE_ID);
+    expect(html).toContain('"watchOnly":false');
+    expect(html).toContain('"policy":"interactive"');
+  });
+
+  it("роль watch-only: стартовые флаги policy=interactive, watchOnly=true", async () => {
+    const shareId = "share-page-role-watch-only";
+    await registerTunnel(
+      shareId,
+      "gateway-page-role-watch-only",
+      pageAnswer("<html><head></head><body>viewer</body></html>"),
+    );
+    const res = await fetch(`${baseUrl}/?shareId=${shareId}`, {
+      headers: { cookie: `relay_viewer_session=${carolViewerCookie}` },
+    });
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain('"policy":"interactive"');
+    expect(html).toContain('"watchOnly":true');
   });
 });
 
@@ -1788,7 +1995,12 @@ describe("owner 管理 политики share（owner-credential, без ста�
       body: JSON.stringify({ op: "call", path: "/api/session/prompt", body: {} }),
     });
     expect(rpcRes.status).toBe(403);
-    expect(await rpcRes.json()).toEqual({ error: "watch_only_denied" });
+    expect(await rpcRes.json()).toEqual({
+      error: {
+        code: WATCH_ONLY_DENIED_CODE,
+        message: denyTexts("en").policy,
+      },
+    });
 
     const streamRes = await fetch(`${baseUrl}/__share/rpc?shareId=${shareId}`, {
       method: "POST",

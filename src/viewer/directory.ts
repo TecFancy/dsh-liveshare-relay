@@ -8,7 +8,12 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { sendHtml, sendText, sendRedirect } from '../http/index.js';
-import type { ShareRecord } from '../store/index.js';
+import type { SharePolicy, ShareRecord } from '../store/index.js';
+import {
+  directoryPolicyTexts,
+  viewerLocaleFromAcceptLanguage,
+  type ViewerLocale,
+} from './messages.js';
 
 /** 目录页依赖。 */
 export interface ShareDirectoryDeps {
@@ -26,6 +31,8 @@ interface DirectoryEntry {
   readonly title: string;
   readonly online: boolean;
   readonly createdAt: number;
+  /** 分享的访问策略：`watch-only` 时在条目上显示「只读」徽标。 */
+  readonly policy: SharePolicy;
 }
 
 /** HTML 转义：目录里所有文本都来自分享记录，必须转义。 */
@@ -58,7 +65,13 @@ function entriesOf(
     // sessionId）。它不是给人用的链接，出现在目录里只会是噪音。
     if (share.sessionTitle === share.sessionId) continue;
     const title = share.sessionTitle !== '' ? share.sessionTitle : '未命名会话';
-    entries.push({ shareId: share.shareId, title, online: onlineOf(share.shareId), createdAt: share.createdAt });
+    entries.push({
+      shareId: share.shareId,
+      title,
+      online: onlineOf(share.shareId),
+      createdAt: share.createdAt,
+      policy: share.policy,
+    });
   }
   return entries;
 }
@@ -67,9 +80,15 @@ function entriesOf(
  * 渲染目录页。
  * @param displayName - 当前账号展示名。
  * @param entries - 分享条目。
+ * @param locale - 文案语言（按请求的 `Accept-Language`；页面本身是 `zh-CN`，兜底 `zh`）。
  * @returns 完整 HTML。
  */
-export function renderShareDirectory(displayName: string, entries: readonly DirectoryEntry[]): string {
+export function renderShareDirectory(
+  displayName: string,
+  entries: readonly DirectoryEntry[],
+  locale: ViewerLocale = 'zh',
+): string {
+  const policyTexts = directoryPolicyTexts(locale);
   const rows =
     entries.length === 0
       ? '<p class="empty">这个账号还没有可用的分享。</p>'
@@ -78,8 +97,13 @@ export function renderShareDirectory(displayName: string, entries: readonly Dire
             const href = `/?shareId=${encodeURIComponent(entry.shareId)}`;
             const when = new Date(entry.createdAt).toLocaleString('zh-CN', { hour12: false });
             const state = entry.online ? '<span class="dot online"></span>在线' : '<span class="dot"></span>离线';
+            // 分享策略直接标在条目上：所有者一眼看到哪些链接是「只能看」。
+            const policy =
+              entry.policy === 'watch-only'
+                ? `<span class="policy" title="${escapeHtml(policyTexts.title)}">${escapeHtml(policyTexts.badge)}</span>`
+                : '';
             return `<li><a href="${escapeHtml(href)}">${escapeHtml(entry.title)}</a>`
-              + `<span class="meta">${state} · ${escapeHtml(when)}</span></li>`;
+              + `<span class="meta">${policy}${state} · ${escapeHtml(when)}</span></li>`;
           })
           .join('')}</ul>`;
   return `<!doctype html>
@@ -105,6 +129,8 @@ export function renderShareDirectory(displayName: string, entries: readonly Dire
   .meta { color: #7d8aa3; font-size: .82rem; display: flex; align-items: center; gap: .35rem; }
   .dot { width: .5rem; height: .5rem; border-radius: 50%; background: #5b6472; display: inline-block; }
   .dot.online { background: #3ddc84; }
+  .policy { padding: .05rem .45rem; border-radius: 999px; background: #2a3346; color: #cbd5e8;
+            font-size: .78rem; white-space: nowrap; }
   .empty { color: #9aa6bd; margin: .4rem 0 0; }
 </style>
 </head>
@@ -139,7 +165,12 @@ export function handleShareDirectory(
     return;
   }
   const entries = entriesOf(deps.sharesOf(principal.ownerId), deps.onlineOf, deps.now());
-  sendHtml(res, 200, renderShareDirectory(principal.displayName, entries));
+  // 页面本身固定 zh-CN：Accept-Language 没给出可用语言（含 undici 的 `*`）时沿用中文。
+  const locale: ViewerLocale = viewerLocaleFromAcceptLanguage(
+    req.headers['accept-language'],
+    'zh',
+  );
+  sendHtml(res, 200, renderShareDirectory(principal.displayName, entries, locale));
 }
 
 /**

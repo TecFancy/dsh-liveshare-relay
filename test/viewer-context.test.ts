@@ -19,7 +19,7 @@ const actor = {
   tenantId: "default",
   subjectId: "viewer-1",
 };
-const viewer = { actor, displayName: "Bob" };
+const viewer = { actor, displayName: "Bob", userId: "bob" };
 
 function makeShare(overrides: Partial<ShareRecord> = {}): ShareRecord {
   return {
@@ -52,6 +52,7 @@ function factsOf(
     ownerSubjectId: "owner-1",
     dshVersion: "0.2.2-rc.5",
     viewer,
+    watchOnly: false,
     ...overrides,
   };
 }
@@ -163,6 +164,39 @@ describe("buildViewerContext", () => {
     ).toBe(false);
   });
 
+  it("интерактивный шар без ограничения роли: policy=interactive, watchOnly=false", () => {
+    const body = record(
+      buildViewerContext(factsOf(makeShare({ policy: "interactive" }))),
+    );
+    const capabilities = record(body["capabilities"]);
+    expect(capabilities["policy"]).toBe("interactive");
+    expect(capabilities["watchOnly"]).toBe(false);
+  });
+
+  it("шар watch-only: policy=watch-only, watchOnly=true (страница предупредит заранее)", () => {
+    const body = record(
+      buildViewerContext(
+        factsOf(makeShare({ policy: "watch-only" }), { watchOnly: true }),
+      ),
+    );
+    const capabilities = record(body["capabilities"]);
+    expect(capabilities["policy"]).toBe("watch-only");
+    expect(capabilities["watchOnly"]).toBe(true);
+  });
+
+  it("интерактивный шар, но роль без canInteract: policy=interactive, watchOnly=true", () => {
+    const body = record(
+      buildViewerContext(
+        factsOf(makeShare({ policy: "interactive" }), { watchOnly: true }),
+      ),
+    );
+    const capabilities = record(body["capabilities"]);
+    // Политика остаётся интерактивной: зрителю показываем «ограничение учётной записи»,
+    // а не «политику доступа к сеансу» (тексты разные).
+    expect(capabilities["policy"]).toBe("interactive");
+    expect(capabilities["watchOnly"]).toBe(true);
+  });
+
   it("拒绝/结束状态只回「为什么不能看」和读者自己，不泄露分享者事实", () => {
     const cases = [
       [makeShare({ stopped: true }), "share-stopped"],
@@ -188,6 +222,9 @@ describe("buildViewerContext", () => {
       expect(capabilities["online"]).toBeUndefined();
       expect(capabilities["ownerDisplayName"]).toBeUndefined();
       expect(capabilities["fork"]).toBeUndefined();
+      // Политика и watchOnly — тоже: без доступа к сеансу нечего предупреждать
+      expect(capabilities["policy"]).toBeUndefined();
+      expect(capabilities["watchOnly"]).toBeUndefined();
       expect(body["ownerDisplayName"]).toBeUndefined();
       expect(body["ownerSubjectId"]).toBeUndefined();
       expect(body["dshVersion"]).toBeUndefined();

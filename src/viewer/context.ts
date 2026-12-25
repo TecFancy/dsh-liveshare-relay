@@ -22,6 +22,7 @@ import type { ShareRpcActor } from '@deepseek-ai/dsh-experimental-liveshare-prot
 import { sendJson, sendText } from '../http/index.js';
 import type { ShareRecord } from '../store/index.js';
 import { checkAccess, type AccessResult } from './access.js';
+import { effectiveWatchOnly } from './policy.js';
 
 /** 页面级原因码：分享的结束，或读者失去访问权。 */
 export type ViewerReasonCode = 'share-stopped' | 'share-expired' | 'viewer-not-authorized';
@@ -30,6 +31,8 @@ export type ViewerReasonCode = 'share-stopped' | 'share-expired' | 'viewer-not-a
 export interface ViewerPrincipal {
   readonly actor: ShareRpcActor;
   readonly displayName: string;
+  /** relay 内部用户 id（用于读 capability `canInteract`，不发给客户端）。 */
+  readonly userId: string;
 }
 
 /** 组装一次 context 回答所需的全部事实。 */
@@ -48,6 +51,11 @@ export interface ViewerContextFacts {
   readonly dshVersion: string | undefined;
   /** 读者身份。 */
   readonly viewer: ViewerPrincipal;
+  /**
+   * 该读者此刻是否被强制「只读」：分享是 `watch-only`，或读者没有 `canInteract`。
+   * 与 RPC 过滤用同一个函数（`effectiveWatchOnly`），否则页面提示和实际行为会不一致。
+   */
+  readonly watchOnly: boolean;
 }
 
 /**
@@ -79,6 +87,8 @@ function reasonCodeOf(access: AccessResult): ViewerReasonCode | undefined {
  * - `capabilities.sessionMode`：`view` / `write`，决定页面档位；
  * - `capabilities.sessionModeReason`：结束原因或无权原因；
  * - `capabilities.fork`：旧版客户端的布尔分叉开关（新版从访问快照读，不读这里）；
+ * - `capabilities.policy` / `capabilities.watchOnly`：relay 自己的加法扩展，只为
+ *   viewer 页面的提示脚本（`policy-notice.ts`）；DSH 客户端不读这两个字段；
  * - `ownerDisplayName` / `ownerSubjectId` / `dshVersion` / `viewer`：纯展示事实。
  * @param facts - 组装事实。
  * @returns 可直接 JSON 序列化的回答体。
@@ -101,6 +111,11 @@ export function buildViewerContext(facts: ViewerContextFacts): Record<string, un
     sessionMode: facts.share.sessionMode,
     // 旧版分支开关；新版客户端只在 sessionMode 缺失时才读它，保留只为兼容
     fork: facts.share.allowsFork,
+    // relay 的加法扩展（DSH 客户端不读，viewer 页面自己的提示脚本读）：
+    // 分享的访问策略和「该读者此刻是否被强制只读」。`watchOnly` 已经在 relay 里
+    // 真正生效（rpc 丢弃交互 op），这里只是把同一个判定告诉页面，让它提前提示。
+    policy: facts.share.policy,
+    watchOnly: facts.watchOnly,
     ...(facts.ownerDisplayName === '' ? {} : { ownerDisplayName: facts.ownerDisplayName }),
     ...(reason === undefined ? {} : { sessionModeReason: reason }),
   };
@@ -127,6 +142,8 @@ export interface ViewerContextDeps {
     | undefined;
   /** 当前时间（毫秒）。 */
   readonly now: () => number;
+  /** 读者的 capability `canInteract`（`Users.capabilitiesOf(userId).canInteract`）。 */
+  readonly canInteractOf: (userId: string) => boolean;
 }
 
 /**
@@ -181,6 +198,12 @@ export function handleViewerContext(
       ownerSubjectId: owner?.subjectId ?? '',
       dshVersion: registration?.dshVersion ?? share.dshVersion,
       viewer: principal,
+      // 与 RPC 过滤用同一个判定（`main.ts` 的 `__share/rpc` 分支）：页面提示
+      // 必须和真实过滤一致，否则要么提前吓到读者，要么承诺一个会被丢弃的输入。
+      watchOnly: effectiveWatchOnly(
+        share.policy,
+        deps.canInteractOf(principal.userId),
+      ),
     }),
   );
 }

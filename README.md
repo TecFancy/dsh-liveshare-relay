@@ -28,8 +28,14 @@ no anonymous viewer path.
 - Opaque forwarding of `call` / `stream-*` frames and page assets; the relay never parses tool
   traffic and never forwards viewer-supplied identity.
 - Per-share `watch-only` policy: the relay drops the session-input viewer → host `call`s
-  (`session/prompt`, `session/cancel`; they never reach the host) and answers `watch_only_denied`,
-  while stream reads and the session reads that also travel over `call` keep working.
+  (`session/prompt`, `session/cancel`; they never reach the host) and answers
+  `403 {"error":{"code":"liveshare/watch-only-denied","message":"…"}}` with a localized,
+  human-readable `message`; stream reads and the session reads that also travel over `call` keep
+  working.
+- Viewer-facing policy feedback: the viewer page gets a top-center notice banner (driven by the
+  additive `capabilities.policy` / `capabilities.watchOnly` fields of `/__liveshare/context`), the
+  share directory badges `watch-only` shares, and the refusal above explains itself instead of
+  `Relay answered HTTP 403`.
 - Full rc.5 viewer contract, including `GET /__liveshare/context` (page state: mode, reason, owner
   identity, online flag) and viewer sign-in entry `GET /__liveshare/auth/start`.
 - Viewer share directory at `/` (the target of DSH's "back to share list" and brand links).
@@ -178,7 +184,11 @@ relay behaves exactly as before.
 
 In `watch-only`, the relay drops the viewer → host session-input `call`s — endpoints
 `session/prompt` and `session/cancel` — **before forwarding**: the host never receives them, and
-the viewer gets `403 {"error":"watch_only_denied"}`. Stream reads
+the viewer gets `403 {"error":{"code":"liveshare/watch-only-denied","message":"…"}}`. The `message`
+is localized from `Accept-Language` (`ru` / `en` / `zh`) and phrased in user terms ("this
+session's access policy is “View only”: the message was not sent"); the `code` matches the
+carrier's `codeShaped`, so the DSH client renders that message instead of
+`Relay answered HTTP 403 (liveshare/relay-error)`. Stream reads
 (`stream-open` / `stream-next` / `stream-cancel`), page assets and the read-only `call`s
 (`/api/session/list`, `/api/session/state`, `/api/session/page`, …) keep working, so the viewer
 still lists sessions and sees output and state. The effective mode is
@@ -198,6 +208,26 @@ dsh-liveshare-relay share set-policy <shareId> watch-only|interactive
 Refused frames are audited (`viewer.frame.denied`; op and, for `call`, the path, plus
 type/user/share — no body contents) and rate limited per viewer
 (`RELAY_DENIED_FRAME_MAX_ATTEMPTS` / `RELAY_DENIED_FRAME_WINDOW_MS`).
+
+### What the viewer sees under `watch-only`
+
+DSH does not know about the relay policy, so the relay surfaces it on its own surfaces:
+
+- `GET /__liveshare/context` carries two additive capability fields: `policy` (`interactive` /
+  `watch-only`) and `watchOnly` (effective: the share policy is `watch-only` **or** the user lacks
+  `canInteract`). The rc.5 client ignores unknown fields; the relay's own notice script reads them.
+- The relay injects a small notice script into the viewer page as the second `<script>` in
+  `<head>`, right after the carrier. While `watchOnly` is true it renders a fixed top-center banner
+  `#liveshare-policy-notice` below DSH's own status banner (`#liveshare-viewer-status`) when that
+  one is visible: “This session's access policy is “View only”…”, «Действует политика доступа к
+  сеансу «Только просмотр»…», 当前会话的访问策略为「仅限查看」… (the language follows the page's
+  `<html lang>`). It re-reads the context on `focus` / `visibilitychange`, so flipping the policy
+  back to `interactive` removes the banner without a reload. The composer itself is **not**
+  disabled: DSH's `ctx.conversation.blocks` registry has one slot per session and DSH's own viewer
+  plugin overwrites it on every publish.
+- A viewer who sends anyway gets the localized refusal message described above.
+- `GET /` badges `watch-only` shares (`Только просмотр` / `View only` / `仅限查看`, chosen from
+  `Accept-Language`, falling back to Chinese) with a tooltip explaining the effect.
 
 ### Owner policy API (owner-authenticated)
 
@@ -342,7 +372,9 @@ DSH. Two relay-owned surfaces help navigation:
 - `GET /__liveshare/context` tells the page its state. Stopped/expired/denied shares are reported as
   `200` with `capabilities.sessionModeReason` because the rc.5 client only maps `404`/`401` statuses
   itself; denied responses are redacted to the reason, the share's access tier, and the reader's own
-  identity — never the owner's name, the allowlist, or the online flag.
+  identity — never the owner's name, the allowlist, or the online flag. For readers who may view it
+  also carries the additive `capabilities.policy` / `capabilities.watchOnly` fields that feed the
+  relay's own policy notice (see “What the viewer sees under `watch-only`”); DSH ignores them.
 - Relay `watch-only` is enforced server-side and is independent of the page's DSH `sessionMode`: a
   `view` tier only hides the composer, it does not stop a crafted `call` to `/api/session/prompt`
   from reaching the host. Only the relay policy (and the `watch-only` role) drop it. The relay

@@ -9,6 +9,10 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { viewerCarrierScript, type ViewerCarrierOptions } from '@deepseek-ai/dsh-experimental-liveshare-protocol';
 import { sendHtml, sendText } from '../http/index.js';
 import type { TunnelManager } from '../owner/tunnel.js';
+import {
+  viewerPolicyNoticeScript,
+  type ViewerPolicyState,
+} from './policy-notice.js';
 
 /** 允许的页面资源路径前缀。 */
 const ASSET_PREFIXES = ['assets/', 'plugins/'] as const;
@@ -121,32 +125,42 @@ async function fetchAsset(
 }
 
 /**
- * 把 carrier 脚本注入 HTML 的 `<head>` 最前面。
+ * 把脚本注入 HTML 的 `<head>` 最前面，按数组顺序拼接。
  *
- * 必须在 shell 入口之前执行，否则 Connection 插件找不到 `__DSH_TRANSPORT__`。
+ * carrier 必须排在最前：它在 shell 入口之前执行，否则 Connection 插件找不到
+ * `__DSH_TRANSPORT__`。提示脚本排在后面，但仍在 head 里，保证它先于页面代码注册。
  * @param html - owner 的页面。
- * @param carrier - carrier 脚本内容。
+ * @param scripts - 脚本内容（不含 `<script>` 标签）。
  * @returns 注入后的页面。
  */
-function injectCarrier(html: string, carrier: string): string {
-  // 转义 `</script` 防止提前闭合
-  const safe = carrier.replace(/<\/script/giu, '<\\/script');
-  const tag = `<script>${safe}</script>`;
+export function injectHeadScripts(
+  html: string,
+  scripts: readonly string[],
+): string {
+  // 每个脚本都转义 `</script` 防止提前闭合（数据里出现 `</script>` 也不能逃出标签）
+  const tags = scripts
+    .map((script) => `<script>${script.replace(/<\/script/giu, '<\\/script')}</script>`)
+    .join('');
   const headMatch = /<head\b[^>]*>/iu.exec(html);
   if (headMatch === null) {
     // 没有 head 就放在最前面
-    return tag + html;
+    return tags + html;
   }
   const insertAt = headMatch.index + headMatch[0].length;
-  return html.slice(0, insertAt) + tag + html.slice(insertAt);
+  return html.slice(0, insertAt) + tags + html.slice(insertAt);
 }
 
 /**
  * 处理 viewer 页面请求。
+ *
+ * 除了 carrier，还会注入「策略提示」脚本：DSH 自己不知道分享策略，只有 relay 能提前
+ * 告诉访客「只能看」。两个脚本都进 `<head>`，carrier 在前。
  * @param req - 请求。
  * @param res - 响应。
  * @param shareId - 分享 id。
+ * @param sessionId - 会话 id（来自 owner 的注册信息）。
  * @param actor - 访客身份。
+ * @param policy - 该访客此刻生效的策略状态（决定是否显示提示）。
  * @param deps - 依赖。
  */
 export async function handleViewerPage(
@@ -155,6 +169,7 @@ export async function handleViewerPage(
   shareId: string,
   sessionId: string,
   actor: { providerId: string; tenantId: string; subjectId: string },
+  policy: ViewerPolicyState,
   deps: ViewerPageDeps,
 ): Promise<void> {
   const document = await fetchAsset(shareId, '', actor, deps);
@@ -171,7 +186,13 @@ export async function handleViewerPage(
     readTimeoutMs: deps.readTimeoutMs,
   };
   const carrier = viewerCarrierScript(carrierOptions);
-  sendHtml(res, 200, injectCarrier(html, carrier));
+  const notice = viewerPolicyNoticeScript({
+    basePath: deps.basePath,
+    shareId,
+    policy: policy.policy,
+    watchOnly: policy.watchOnly,
+  });
+  sendHtml(res, 200, injectHeadScripts(html, [carrier, notice]));
 }
 
 /**

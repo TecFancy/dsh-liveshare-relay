@@ -5,6 +5,8 @@
 import { describe, expect, it } from "vitest";
 import { isViewerAssetPath } from "../src/viewer/page.js";
 import { checkAccess, statusForReason } from "../src/viewer/access.js";
+import { renderShareDirectory } from "../src/viewer/directory.js";
+import { directoryPolicyTexts } from "../src/viewer/messages.js";
 import type { ShareRecord } from "../src/store/index.js";
 
 const actor = {
@@ -138,6 +140,49 @@ describe("checkAccess", () => {
       subjectId: "viewer-1",
     };
     expect(checkAccess(share, badActor, 2_000).ok).toBe(false);
+  });
+});
+
+function makeEntry(policy: ShareRecord["policy"]) {
+  return {
+    shareId: "share-1",
+    title: "Сеанс",
+    online: true,
+    createdAt: 1_000,
+    policy,
+  };
+}
+
+describe("renderShareDirectory (бейдж политики доступа к сеансу)", () => {
+  it("watch-only помечается бейджем с подсказкой", () => {
+    const html = renderShareDirectory("Alice", [makeEntry("watch-only")], "ru");
+    expect(html).toContain('<span class="policy"');
+    expect(html).toContain(directoryPolicyTexts("ru").badge);
+    expect(html).toContain(directoryPolicyTexts("ru").title);
+  });
+
+  it("interactive без бейджа", () => {
+    const html = renderShareDirectory(
+      "Alice",
+      [makeEntry("interactive")],
+      "ru",
+    );
+    expect(html).not.toContain('class="policy"');
+  });
+
+  it("локаль по умолчанию — китайская (страница сама lang=zh-CN)", () => {
+    const html = renderShareDirectory("Alice", [makeEntry("watch-only")]);
+    expect(html).toContain(directoryPolicyTexts("zh").badge);
+  });
+
+  it("название сеанса экранируется (бейдж не повод ослаблять escape)", () => {
+    const html = renderShareDirectory(
+      "Alice",
+      [{ ...makeEntry("watch-only"), title: "<img src=x onerror=alert(1)>" }],
+      "ru",
+    );
+    expect(html).not.toContain("<img");
+    expect(html).toContain("&lt;img");
   });
 });
 

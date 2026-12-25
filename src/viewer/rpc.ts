@@ -12,6 +12,12 @@ import type { AuditStore } from "../store/index.js";
 import type { RateLimiter } from "../auth/rate-limit.js";
 import { isReadOnlyViewerRequest } from "./policy.js";
 import type { ShareRpcActor } from "@deepseek-ai/dsh-experimental-liveshare-protocol";
+import {
+  denyTexts,
+  viewerLocaleFromAcceptLanguage,
+  WATCH_ONLY_DENIED_CODE,
+} from "./messages.js";
+import type { SharePolicy } from "./policy.js";
 
 /** viewer RPC 的依赖。 */
 export interface ViewerRpcDeps {
@@ -25,6 +31,12 @@ export interface ViewerRpcDeps {
    * поэтому смена политики на лету применяется без разрыва соединения.
    */
   readonly watchOnly: boolean;
+  /**
+   * Политика шара. Нужна только для текста отказа: `watch-only` — «действует политика
+   * доступа к сеансу», `interactive` при `watchOnly: true` — «ограничение учётной записи».
+   * Само решение о дропе принимает `watchOnly`.
+   */
+  readonly policy: SharePolicy;
   /** Аудит: пишем отклонённые кадры (тип, пользователь, шар; без содержимого). */
   readonly audit: AuditStore;
   /** Лимит на флуд отклонёнными кадрами в минуту на зрителя. */
@@ -107,7 +119,18 @@ export async function handleViewerRpc(
       // Только метаданные: имя op и путь вызова (без тела).
       detail: op === "call" ? `op=call path=${path}` : `op=${op}`,
     });
-    sendJson(res, 403, { error: "watch_only_denied" });
+    // Форма ошибки — `{ error: { code, message } }`: именно её читает carrier
+    // (`viewer-carrier.ts`), и только такой `code` проходит его `codeShaped`.
+    // Прежний `watch_only_denied` (подчёркивания) деградировал до `liveshare/relay-error`,
+    // и зритель видел «Relay answered HTTP 403» без объяснения.
+    const locale = viewerLocaleFromAcceptLanguage(req.headers["accept-language"]);
+    const texts = denyTexts(locale);
+    sendJson(res, 403, {
+      error: {
+        code: WATCH_ONLY_DENIED_CODE,
+        message: deps.policy === "watch-only" ? texts.policy : texts.account,
+      },
+    });
     return;
   }
 

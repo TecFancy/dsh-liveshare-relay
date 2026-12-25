@@ -27,7 +27,7 @@ read/interactive decision; `body`/`payload` are forwarded verbatim
 | `stream-next` | viewer → host | Poll the next chunk of a stream | **yes** | — (would break viewing) |
 | `stream-cancel` | viewer → host | Close a stream the viewer opened | **yes** | — (would leak owner-side streams) |
 | `call` → read endpoint | viewer → host | Read-only RPC: `session/list`, `session/state`, `session/page`, `session/events`, `commands/list`, page-origin `/api/present.host` and `/open-in-app/apps` | **yes** | — (would break viewing: the session list stays empty) |
-| `call` → interactive endpoint | viewer → host | `session/prompt`, `session/cancel` (the session-input endpoints) | **no** | Dropped before forward; viewer gets `403 {error:"watch_only_denied"}`; the host never sees the frame |
+| `call` → interactive endpoint | viewer → host | `session/prompt`, `session/cancel` (the session-input endpoints) | **no** | Dropped before forward; viewer gets `403 {error:{code:"liveshare/watch-only-denied", message}}` (localized `message`, code passes the carrier's `codeShaped`); the host never sees the frame |
 | `asset` | viewer → host | Fetch page assets (served via `page.ts`, not this handler) | yes (separate path) | — |
 
 Only `call`/`stream-open`/`stream-next`/`stream-cancel` reach
@@ -73,7 +73,9 @@ Re-check on a stand (metadata only, never contents):
 1. Enable `RELAY_LOG_ENABLED=true` or read the `viewer.frame.denied` audit rows (`detail` is
    `op=call path=/api/session/prompt`); confirm the denied paths are prompt/cancel only.
 2. With the share in `watch-only`, the session list and output are visible, and submitting a
-   prompt answers `403 {"error":"watch_only_denied"}`.
+   prompt answers `403 {"error":{"code":"liveshare/watch-only-denied","message":"…"}}`; the viewer
+   page also shows the `#liveshare-policy-notice` banner (driven by `capabilities.watchOnly` from
+   `/__liveshare/context`) before any attempt.
 3. If DSH adds another session-input endpoint, extend `INTERACTIVE_VIEWER_CALL_ENDPOINTS` and
    re-run the watch-only integration tests.
 

@@ -544,6 +544,8 @@ export function createRelay(config: RelayConfig): Relay {
                 dshVersion: registration.dshVersion,
               };
         },
+        // capability читаем на каждый запрос: смена роли применяется без перелогина
+        canInteractOf: (userId) => users.capabilitiesOf(userId).canInteract,
         now,
       });
       return true;
@@ -580,6 +582,7 @@ export function createRelay(config: RelayConfig): Relay {
         streams,
         now,
         watchOnly,
+        policy: access.share.policy,
         audit: stores.audit,
         denyLimiter,
       });
@@ -596,8 +599,8 @@ export function createRelay(config: RelayConfig): Relay {
         : queryShareId;
     if (shareId === "") return false;
 
-    const actor = viewerActorOf(req);
-    if (actor === undefined) {
+    const principal = viewerPrincipalOf(req);
+    if (principal === undefined) {
       // 未登录：跳转到登录页
       const returnTo = encodeURIComponent(
         `${path}?shareId=${encodeURIComponent(shareId)}`,
@@ -609,12 +612,20 @@ export function createRelay(config: RelayConfig): Relay {
       res.end();
       return true;
     }
+    const actor = principal.actor;
 
     const access = checkAccess(stores.shares.get(shareId), actor, now());
     if (!access.ok) {
       sendText(res, statusForReason(access.reason), access.reason);
       return true;
     }
+
+    // 页面提示与服务端过滤用同一个判定（与 __share/rpc 分支一致）：不能出现
+    // 「页面说能发、rpc 把请求丢掉」或者反过来。
+    const watchOnly = effectiveWatchOnly(
+      access.share.policy,
+      users.capabilitiesOf(principal.userId).canInteract,
+    );
 
     const pageDeps = {
       tunnel,
@@ -644,6 +655,7 @@ export function createRelay(config: RelayConfig): Relay {
         shareId,
         registration?.sessionId ?? "",
         actor,
+        { policy: access.share.policy, watchOnly },
         pageDeps,
       );
       return true;
@@ -667,7 +679,7 @@ export function createRelay(config: RelayConfig): Relay {
    */
   function viewerPrincipalOf(
     req: import("node:http").IncomingMessage,
-  ): (ViewerPrincipal & { readonly userId: string }) | undefined {
+  ): ViewerPrincipal | undefined {
     const token = readCookie(req.headers.cookie, COOKIE_NAMES.viewer);
     if (token === "") return undefined;
     const record = sessions.verify(token, "viewer", now());
@@ -683,17 +695,6 @@ export function createRelay(config: RelayConfig): Relay {
       displayName: user.displayName,
       userId: user.userId,
     };
-  }
-
-  /**
-   * 从 viewer session 构造 actor。
-   *
-   * actor 由 relay 构造，绝不来自请求体——这是防身份冒用的关键。
-   */
-  function viewerActorOf(
-    req: import("node:http").IncomingMessage,
-  ): { providerId: string; tenantId: string; subjectId: string } | undefined {
-    return viewerPrincipalOf(req)?.actor;
   }
 
   return {
