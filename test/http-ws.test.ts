@@ -2321,6 +2321,69 @@ describe("owner 管理 политики share（owner-credential, без ста�
     expect(body.policy).toBe("watch-only");
     expect(typeof body.version).toBe("number");
   });
+
+  it("watch-only переживает повторную регистрацию без policy (перезапуск DSH / реконнект туннеля)", async () => {
+    const shareId = "owner-policy-sticky";
+    const gatewayToken = "gateway-owner-policy-sticky";
+    const close = await registerTunnel(shareId, gatewayToken);
+    const put = await fetch(policyUrl(shareId), {
+      method: "PUT",
+      headers: { ...ownerHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({ policy: "watch-only" }),
+    });
+    expect(put.status).toBe(200);
+    close();
+    await new Promise((resolve) => setTimeout(resolve, 150));
+
+    // «Перезапуск DSH»: тот же shareId, параметра policy нет — DSH его не шлёт
+    await registerTunnel(shareId, gatewayToken);
+    expect(relay.stores.shares.get(shareId)?.policy).toBe("watch-only");
+    const res = await fetch(
+      `${baseUrl}/__liveshare/context?shareId=${shareId}`,
+      { headers: { cookie: `relay_viewer_session=${viewerCookie}` } },
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      capabilities?: Record<string, unknown>;
+    };
+    expect(body.capabilities?.["policy"]).toBe("watch-only");
+    expect(body.capabilities?.["watchOnly"]).toBe(true);
+    // ложной смены политики повторная регистрация не пишет
+    const changed = relay.stores.audit
+      .listByShare(shareId)
+      .filter((event) => event["event"] === "share.policy.changed");
+    expect(changed).toHaveLength(1); // только PUT владельца
+  });
+
+  it("явный policy в регистрации применяется и аудируется как via=register", async () => {
+    const shareId = "owner-policy-register-explicit";
+    const gatewayToken = "gateway-owner-policy-register-explicit";
+    const closeFirst = await registerTunnel(shareId, gatewayToken);
+    closeFirst();
+    await new Promise((resolve) => setTimeout(resolve, 150));
+
+    await registerTunnel(shareId, gatewayToken, undefined, {
+      policy: "watch-only",
+    });
+    expect(relay.stores.shares.get(shareId)?.policy).toBe("watch-only");
+    const policyChanges = (): Record<string, unknown>[] =>
+      relay.stores.audit
+        .listByShare(shareId)
+        .filter((event) => event["event"] === "share.policy.changed");
+    const registered = policyChanges().find((event) =>
+      String(event["detail"]).includes("via=register"),
+    );
+    expect(registered).toBeDefined();
+    expect(registered?.["actor_key"]).toBe("alice");
+    expect(registered?.["detail"]).toBe("policy=watch-only via=register");
+
+    // повтор с тем же значением — новой записи о смене политики не добавляет
+    const before = policyChanges().length;
+    await registerTunnel(shareId, gatewayToken, undefined, {
+      policy: "watch-only",
+    });
+    expect(policyChanges()).toHaveLength(before);
+  });
 });
 
 describe("owner login polling", () => {

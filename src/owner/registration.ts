@@ -17,10 +17,13 @@ export interface RegistrationRequest {
   readonly accessMode: "open" | "selected";
   readonly sessionMode: "view" | "write";
   /**
-   * Политика релея. Отсутствие в регистрации читается как `interactive` —
-   * релей не угадывает и ведёт себя как раньше (обратная совместимость).
+   * Политика релея. `undefined` — «хост политику не заявляет»: релей сохраняет
+   * уже записанную политику шара, а для нового шара берёт `interactive`.
+   * DSH-хост этот параметр не передаёт вовсе (`registration-url.ts`), поэтому
+   * отсутствие нельзя читать как `interactive`: иначе перезапуск DSH или
+   * реконнект туннеля сбрасывал бы `watch-only` (см. план 12).
    */
-  readonly policy: SharePolicy;
+  readonly policy: SharePolicy | undefined;
   readonly allowsFork: boolean;
   readonly allowedSubjectIds: readonly string[];
   readonly expiresAt: string | undefined;
@@ -102,14 +105,19 @@ export function parseRegistration(url: URL): RegistrationRequest {
     );
   }
 
-  // Политика релея: отдельна от sessionMode. Отсутствие → interactive (совместимость).
-  const rawPolicy = params.get("policy") ?? "interactive";
-  const policy = parseSharePolicy(rawPolicy);
-  if (policy === undefined) {
-    throw new RegistrationRejected(
-      403,
-      `unsupported share policy ${JSON.stringify(rawPolicy)}`,
-    );
+  // Политика релея: отдельна от sessionMode. Отсутствие — «не менять»
+  // (не `interactive`): DSH-хост параметр не шлёт, и каждый его реконнект
+  // сбрасывал бы watch-only в interactive.
+  const rawPolicy = params.get("policy");
+  let policy: SharePolicy | undefined;
+  if (rawPolicy !== null) {
+    policy = parseSharePolicy(rawPolicy);
+    if (policy === undefined) {
+      throw new RegistrationRejected(
+        403,
+        `unsupported share policy ${JSON.stringify(rawPolicy)}`,
+      );
+    }
   }
 
   // 缺 allowsFork 读作不允许
@@ -179,7 +187,7 @@ export function buildRegistrationUrl(
   params.set("sessionTitle", request.sessionTitle);
   params.set("accessMode", request.accessMode);
   params.set("sessionMode", request.sessionMode);
-  params.set("policy", request.policy);
+  if (request.policy !== undefined) params.set("policy", request.policy);
   params.set("protocolVersion", String(LIVESHARE_PROTOCOL_VERSION));
   params.set("capabilities", request.capabilities.join(","));
   if (request.allowsFork) params.set("allowsFork", "1");

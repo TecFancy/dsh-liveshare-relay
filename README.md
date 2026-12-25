@@ -178,9 +178,12 @@ at least one user; the `owner` role is checked at login time.
 
 ### Share policy: interactive vs watch-only
 
-A share carries a `policy` of `interactive` (default) or `watch-only`. The DSH host may pass it as
-the `policy` registration query parameter; when it does not, the share is `interactive` and the
-relay behaves exactly as before.
+A share carries a `policy` of `interactive` (default) or `watch-only`. A host may declare it with the
+`policy` registration query parameter; DSH never sends one (`registration-url.ts`), and the host has
+no policy concept of its own. An **absent** parameter therefore means *keep*: a re-registration — a
+DSH restart or a tunnel reconnect — leaves the stored policy untouched, and a brand-new share starts
+as `interactive`. A policy a host does declare is applied, and when it differs from the stored one it
+is audited as `share.policy.changed` with `detail: policy=<value> via=register`.
 
 In `watch-only`, the relay drops the viewer → host session-input `call`s — endpoints
 `session/prompt` and `session/cancel` — **before forwarding**: the host never receives them, and
@@ -199,7 +202,8 @@ This is **not** DSH's `sessionMode: view`: `view` only hides the composer client
 `watch-only` is enforced at the relay. See [docs/protocol-notes.md](docs/protocol-notes.md) for the
 channel classification.
 
-Change the policy without a restart via the CLI (the admin fallback for hosts that do not send it):
+Change the policy without a restart via the CLI (the admin fallback; the policy is relay state and
+survives re-registrations):
 
 ```sh
 dsh-liveshare-relay share set-policy <shareId> watch-only|interactive

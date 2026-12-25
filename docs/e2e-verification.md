@@ -93,3 +93,4 @@ installed:
 | User with the `watch-only` role on an `interactive` share | banner and refusal use the account wording («Для вашей учётной записи…», «Ваша учётная запись…») |
 | `GET /` share directory | `watch-only` shares carry the `Только просмотр` badge with the tooltip |
 | Viewer page with the `dsh-liveshare-policy` plugin installed | no «Управление доступом LiveShare» sidebar item and no owner-route error on the viewer page |
+| `watch-only` is set, then DSH restarts (or the tunnel reconnects) | the stored policy is still `watch-only` (`GET /__liveshare/share/policy` → `watch-only`), the viewer page still shows `#liveshare-policy-notice`, the plugin panel shows «Только просмотр», and no new `share.policy.changed` audit event appears |

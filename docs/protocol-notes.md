@@ -89,5 +89,7 @@ DSH registers a `sessionMode` of `view` or `write`. This is **not** `watch-only`
 - `watch-only` is a relay policy that actually drops the session-input calls.
 
 The two are independent: the relay stores its own `policy` on the share and never derives one
-from the other. See [`src/viewer/policy.ts`](../src/viewer/policy.ts:1) and the `policy` column in
-[`src/store/index.ts`](../src/store/index.ts:1).
+from the other. The stored policy is kept across re-registrations: `policy` in the registration URL
+is an explicit host declaration only, and DSH sends none, so a DSH restart or a tunnel reconnect
+never resets `watch-only` to `interactive`. See [`src/viewer/policy.ts`](../src/viewer/policy.ts:1)
+and the `policy` column in [`src/store/index.ts`](../src/store/index.ts:1).

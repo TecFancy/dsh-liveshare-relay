@@ -201,6 +201,38 @@ describe("注册参数解析", () => {
     expect(reg.accessMode).toBe("open");
     expect(reg.sessionMode).toBe("view");
     expect(reg.allowsFork).toBe(false);
+    // «не заявлена» ≠ interactive: иначе перезапуск DSH сбрасывал бы watch-only
+    expect(reg.policy).toBeUndefined();
+  });
+
+  it("policy в регистрации: явный читается, отсутствие — undefined, мусор — 403", () => {
+    const explicit = makeUrl({
+      shareId: "s1",
+      sessionId: "sess1",
+      protocolVersion: "1",
+      policy: "watch-only",
+    });
+    expect(parseRegistration(explicit).policy).toBe("watch-only");
+
+    const absent = makeUrl({
+      shareId: "s1",
+      sessionId: "sess1",
+      protocolVersion: "1",
+    });
+    expect(parseRegistration(absent).policy).toBeUndefined();
+
+    const bogus = makeUrl({
+      shareId: "s1",
+      sessionId: "sess1",
+      protocolVersion: "1",
+      policy: "bogus",
+    });
+    try {
+      parseRegistration(bogus);
+      expect.fail("should throw");
+    } catch (error) {
+      expect((error as RegistrationRejected).status).toBe(403);
+    }
   });
 
   it("协议版本不匹配返回 426", () => {
@@ -347,9 +379,18 @@ describe("注册参数解析", () => {
     expect(parsed.shareId).toBe(original.shareId);
     expect(parsed.accessMode).toBe(original.accessMode);
     expect(parsed.sessionMode).toBe(original.sessionMode);
+    expect(parsed.policy).toBe("watch-only");
     expect(parsed.allowsFork).toBe(true);
     expect(parsed.allowedSubjectIds).toEqual(original.allowedSubjectIds);
     expect(parsed.capabilities).toEqual(original.capabilities);
+
+    // Политика не заявлена — параметра в URL нет вовсе (DSH его не шлёт)
+    const urlWithout = buildRegistrationUrl("http://relay.test", {
+      ...original,
+      policy: undefined,
+    });
+    expect(urlWithout.searchParams.has("policy")).toBe(false);
+    expect(parseRegistration(urlWithout).policy).toBeUndefined();
   });
 });
 

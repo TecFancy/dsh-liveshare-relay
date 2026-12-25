@@ -320,6 +320,12 @@ export function createRelay(config: RelayConfig): Relay {
       const currentShare = stores.shares.get(registration.shareId);
       const owner = stores.owners.get(authResult.ownerId);
       if (owner !== undefined) {
+        // Политика — не факт сессии, а решение владельца на релее: DSH её в
+        // регистрации не передаёт (registration-url.ts), поэтому отсутствие
+        // параметра означает «не менять». Иначе перезапуск DSH или реконнект
+        // туннеля молча возвращал бы watch-only в interactive (fail-open).
+        const policy =
+          registration.policy ?? currentShare?.policy ?? "interactive";
         stores.shares.create({
           shareId: registration.shareId,
           ownerId: authResult.ownerId,
@@ -327,7 +333,7 @@ export function createRelay(config: RelayConfig): Relay {
           sessionTitle: registration.sessionTitle,
           accessMode: registration.accessMode,
           sessionMode: registration.sessionMode,
-          policy: registration.policy,
+          policy,
           allowsFork: registration.allowsFork,
           allowedSubjectIds: registration.allowedSubjectIds,
           expiresAt:
@@ -340,6 +346,23 @@ export function createRelay(config: RelayConfig): Relay {
           ownerDisplayName: registration.ownerDisplayName,
           dshVersion: registration.dshVersion,
         });
+        // Явное изменение политики регистрацией — в аудит: без этого смена
+        // политики по ходу реконнекта остаётся невидимой (как был сброс).
+        if (
+          registration.policy !== undefined &&
+          currentShare !== undefined &&
+          currentShare.policy !== registration.policy
+        ) {
+          stores.audit.record({
+            at: now(),
+            event: "share.policy.changed",
+            shareId: registration.shareId,
+            ownerId: authResult.ownerId,
+            actorKey: authResult.ownerId,
+            outcome: "ok",
+            detail: `policy=${registration.policy} via=register`,
+          });
+        }
       }
       // owner 重连意味着它可能刚升级过：index 文档和 bundle 哈希都会变，
       // 继续用旧缓存会让页面引用已经不存在的老资源。
