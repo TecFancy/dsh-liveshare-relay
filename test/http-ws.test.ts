@@ -1099,3 +1099,116 @@ describe('viewer 页面资源（浏览器真实形状）', () => {
     expect(res.status).toBe(404);
   });
 });
+
+describe('DSH 0.3.0-rc.5：owner-login-poll 与 owner-registration-check', () => {
+  /** 走一遍 owner 授权表单，返回新的 state / verifier / 授权完成页里交回的 code。 */
+  async function authorizeForPoll(state: string, instance: string, verifier: string): Promise<{ code: string; challenge: string }> {
+    const { createHash } = await import('node:crypto');
+    const challenge = createHash('sha256').update(verifier).digest('base64url');
+    const page = await fetch(
+      `${baseUrl}/__liveshare/owner-authorize?state=${state}&code_challenge=${challenge}&instance=${instance}&origin=${encodeURIComponent('http://127.0.0.1:3080')}`,
+      { headers: { cookie: `relay_owner_session=${ownerCookie}` } },
+    );
+    const html = await page.text();
+    const csrf = /name="csrf" value="([^"]*)"/u.exec(html)?.[1] ?? '';
+    const res = await fetch(`${baseUrl}/__liveshare/owner-authorize`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: `relay_owner_session=${ownerCookie}` },
+      body: new URLSearchParams({ state, code_challenge: challenge, instance, origin: 'http://127.0.0.1:3080', csrf }),
+    });
+    const doneHtml = await res.text();
+    return { code: /"code":"([^"]+)"/u.exec(doneHtml)?.[1] ?? '', challenge };
+  }
+
+  async function poll(state: string, instanceKey: string): Promise<{ status: string; code?: string }> {
+    const res = await fetch(`${baseUrl}/__liveshare/owner-login-poll`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ state, instanceKey }),
+    });
+    expect(res.status).toBe(200);
+    return (await res.json()) as { status: string; code?: string };
+  }
+
+  it('授权完成后，Host 轮询能取到同一个授权码并兑换成 credential', async () => {
+    const verifier = randomBytes(32).toString('base64url');
+    const { code } = await authorizeForPoll('poll-state-1', 'poll-inst-1', verifier);
+    expect(code).not.toBe('');
+
+    // 尚未授权过的 state：pending
+    expect((await poll('poll-state-unknown', 'poll-inst-1')).status).toBe('pending');
+    // instanceKey 不匹配：pending，不泄露码
+    expect((await poll('poll-state-1', 'poll-inst-other')).status).toBe('pending');
+
+    const issued = await poll('poll-state-1', 'poll-inst-1');
+    expect(issued.status).toBe('issued');
+    expect(issued.code).toBe(code);
+
+    const redeemed = await fetch(`${baseUrl}/__liveshare/owner-credential`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code, code_verifier: verifier, instanceKey: 'poll-inst-1' }),
+    });
+    expect(redeemed.status).toBe(200);
+    const body = (await redeemed.json()) as { credential?: string };
+    expect(typeof body.credential).toBe('string');
+
+    // 授权码被兑换之后，轮询不再发已用掉的码
+    expect((await poll('poll-state-1', 'poll-inst-1')).status).toBe('pending');
+  });
+
+  it('缺少 state / instanceKey 的轮询请求返回 400', async () => {
+    const res = await fetch(`${baseUrl}/__liveshare/owner-login-poll`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ state: 's' }),
+    });
+    expect(res.status).toBe(400);
+    const wrongMethod = await fetch(`${baseUrl}/__liveshare/owner-login-poll`);
+    expect(wrongMethod.status).toBe(405);
+  });
+
+  it('registration-check：owner credential 合法时返回 {ok:true}', async () => {
+    const res = await fetch(`${baseUrl}/__liveshare/owner-registration-check`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-liveshare-owner-credential': credential },
+      body: JSON.stringify({ sessionId: 'sess-1', gatewayTokenDigest: 'c3R1ZmY=', accessMode: 'open' }),
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true });
+  });
+
+  it('registration-check：缺 credential → owner credential required，伪造 → invalid', async () => {
+    const body = JSON.stringify({ sessionId: 'sess-1', gatewayTokenDigest: 'c3R1ZmY=', accessMode: 'open' });
+    const missing = await fetch(`${baseUrl}/__liveshare/owner-registration-check`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body,
+    });
+    expect(missing.status).toBe(200);
+    expect(await missing.json()).toEqual({ ok: false, code: 'owner credential required' });
+
+    const invalid = await fetch(`${baseUrl}/__liveshare/owner-registration-check`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-liveshare-owner-credential': 'forged.credential' },
+      body,
+    });
+    expect(invalid.status).toBe(200);
+    expect(await invalid.json()).toEqual({ ok: false, code: 'owner credential invalid' });
+  });
+
+  it('registration-check：请求体缺字段返回 400，非 POST 返回 405', async () => {
+    const bad = await fetch(`${baseUrl}/__liveshare/owner-registration-check`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-liveshare-owner-credential': credential },
+      body: JSON.stringify({ sessionId: 'sess-1' }),
+    });
+    expect(bad.status).toBe(400);
+    expect(await bad.json()).toEqual({ ok: false, code: 'bad-request' });
+
+    const wrongMethod = await fetch(`${baseUrl}/__liveshare/owner-registration-check`, {
+      headers: { 'x-liveshare-owner-credential': credential },
+    });
+    expect(wrongMethod.status).toBe(405);
+  });
+});

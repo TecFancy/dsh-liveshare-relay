@@ -135,6 +135,14 @@ async function handleRegistrationCheck(
     sendJson(res, 400, { ok: false, code: 'bad-request' });
     return;
   }
+  const record = body as Record<string, unknown>;
+  const sessionId = typeof record['sessionId'] === 'string' ? record['sessionId'] : '';
+  const digest = typeof record['gatewayTokenDigest'] === 'string' ? record['gatewayTokenDigest'] : '';
+  const accessMode = record['accessMode'];
+  if (sessionId === '' || digest === '' || typeof accessMode !== 'string') {
+    sendJson(res, 400, { ok: false, code: 'bad-request' });
+    return;
+  }
   const credential = ownerCredentialOf(req);
   const ownerId = authenticateOwner(credential, deps);
   if (ownerId === undefined) {

@@ -33,6 +33,8 @@ must fail closed rather than guess.
 | `stream-cancel` authorization | owner answers `viewerReadOnlyAnswer` unless the cancel comes from the stream's original actor (`sameActor`); the relay therefore stores the opening actor with every tracked stream and cancels as that actor | `viewer-dispatch.ts` `case 'stream-cancel'` |
 | Stream id collisions | stream ids belong to the opening page; the owner lets a later open of the same id replace the earlier one; the relay rejects a cross-viewer same-id open with `409 stream-conflict` instead of transferring ownership | `viewer-dispatch.ts` "the older one loses its stream to this open" |
 | `GET /health` (and `/__liveshare/health`) | `{ok, version, protocolVersion, release_id}`; the viewer client reads `release_id` (or `git_sha`) only to display the relay build | `viewer-context.ts` build read |
+| `POST /__liveshare/owner-login-poll` | request `{state, instanceKey}`; 2xx `{status:'pending'}` / `{status:'expired'}` / `{status:'issued', code}` (the same code is returned until it is redeemed) | `dsh-experimental-liveshare@0.3.0-rc.5` `lib/index.js` `collectCode`; verified live 2026-12-26 against a deployed relay and a DSH 0.3.0-rc.5 owner host |
+| `POST /__liveshare/owner-registration-check` | request `{sessionId, gatewayTokenDigest, accessMode}` + `x-liveshare-owner-credential`; 200 `{ok:true}` or `{ok:false, code}` with `owner credential required` / `owner credential invalid` (owner-side also maps `gateway authentication required`) | `dsh-experimental-liveshare@0.3.0-rc.5` `lib/index.js` `registrationCheck`; verified live 2026-12-26 against a deployed relay and a DSH 0.3.0-rc.5 owner host |
 
 ## Unverified
 
