@@ -590,6 +590,69 @@ describe("политика шара (schema v4)", () => {
   });
 });
 
+describe("ShareStore.setPolicyByOwner", () => {
+  const owner = {
+    ownerId: "owner-1",
+    subjectId: "sub-1",
+    displayName: "Owner",
+    providerId: "relay",
+    tenantId: "default",
+  };
+
+  const base = {
+    shareId: "share-policy-owner",
+    ownerId: "owner-1",
+    sessionId: "session-1",
+    sessionTitle: "Policy",
+    accessMode: "open" as const,
+    sessionMode: "view" as const,
+    policy: "interactive" as const,
+    allowsFork: false,
+    allowedSubjectIds: [],
+    expiresAt: undefined,
+    stopped: false,
+    createdAt: 1_000,
+    accessVersion: 1,
+  };
+
+  beforeEach(() => {
+    stores.owners.upsert(owner);
+    stores.shares.create(base);
+  });
+
+  it("owner совпал: политика обновляется, access_version растёт", () => {
+    expect(
+      stores.shares.setPolicyByOwner(
+        "share-policy-owner",
+        "owner-1",
+        "watch-only",
+      ),
+    ).toBe(true);
+    const read = stores.shares.get("share-policy-owner");
+    expect(read?.policy).toBe("watch-only");
+    expect(read?.accessVersion).toBe(2);
+  });
+
+  it("чужой owner: false, политика и access_version не меняются", () => {
+    expect(
+      stores.shares.setPolicyByOwner(
+        "share-policy-owner",
+        "owner-2",
+        "watch-only",
+      ),
+    ).toBe(false);
+    const read = stores.shares.get("share-policy-owner");
+    expect(read?.policy).toBe("interactive");
+    expect(read?.accessVersion).toBe(1);
+  });
+
+  it("несуществующий шар: false", () => {
+    expect(
+      stores.shares.setPolicyByOwner("nope", "owner-1", "watch-only"),
+    ).toBe(false);
+  });
+});
+
 describe("migration 幂等性", () => {
   it("重复打开同一数据库不报错", () => {
     const dir = mkdtempSync(join(tmpdir(), "relay-mig-"));

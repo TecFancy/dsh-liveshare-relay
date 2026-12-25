@@ -206,9 +206,12 @@ and checks that the caller owns the share.
 | `PUT` | `/__liveshare/share/policy?shareId=…` | `{policy}` | Set the policy (`watch-only` / `interactive`) |
 
 Both require the `x-liveshare-owner-credential` header. A missing/expired/revoked credential is
-`401`, a share owned by another owner is `403`, an unknown share is `404`, a stopped/expired share
-is `410`, and an unknown policy value is `400`. Every change is audited as `share.policy.changed`
-with the owner as the actor. No static management token is used or required.
+`401`, a share owned by another owner is `403`, an unknown share is `404`, an unknown policy value
+is `400`, and any other HTTP method is `405`. `410` (`share-stopped` / `share-expired`) is returned
+by `PUT` only, and ownership is checked before the share state, so a foreign owner never learns
+whether someone else's share is stopped. `GET` returns the stored policy of any existing own share,
+including a stopped or expired one. Every change is audited as `share.policy.changed` with the owner
+as the actor. No static management token is used or required.
 
 The flat ACL snapshot returned by `GET /__liveshare/requests` also carries the current `policy`
 (additive), so a host can read it through the route it already uses.

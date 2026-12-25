@@ -1,5 +1,5 @@
 /**
- * CLI релея: локальное управление пользователями без поднятия сервера.
+ * CLI релея: локальное управление пользователями и политикой шаров без поднятия сервера.
  *
  * Использует `RELAY_DATABASE_PATH` (по умолчанию `./data/relay.db`).
  */
@@ -10,7 +10,8 @@ import { runShareCommand } from "./share.js";
 
 const USAGE =
   "usage: relay user <add|remove|list|reset-password|set-role|disable|enable|import|export>\n" +
-  "       relay share set-policy <shareId> watch-only|interactive\n";
+  "       relay share set-policy <shareId> watch-only|interactive\n" +
+  "       relay share show-policy <shareId>\n";
 
 /**
  * Выполнить CLI-команду.

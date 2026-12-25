@@ -14,6 +14,8 @@ import { WebSocket } from "ws";
 import { createRelay, type Relay } from "../src/main.js";
 import { loadConfig } from "../src/config/index.js";
 import { hashPassword } from "../src/auth/users.js";
+import { issueCredential } from "../src/auth/credential.js";
+import { hashToken } from "../src/store/index.js";
 
 let relay: Relay;
 let baseUrl: string;
@@ -1649,7 +1651,28 @@ describe("owner 管理 политики share（owner-credential, без ста�
 
   it("owner меняет политику, enforcement применяется, аудит записан", async () => {
     const shareId = "owner-policy-write";
-    await claimShare(shareId);
+    await registerTunnel(
+      shareId,
+      "gateway-owner-policy-write",
+      undefined,
+      undefined,
+      () => ({
+        status: 200,
+        body: { ok: true },
+      }),
+    );
+
+    // исходная версия ACL до изменения
+    const beforeRes = await fetch(policyUrl(shareId), {
+      headers: ownerHeaders(),
+    });
+    expect(beforeRes.status).toBe(200);
+    const before = (await beforeRes.json()) as {
+      policy?: string;
+      accessVersion?: number;
+    };
+    expect(before.policy).toBe("interactive");
+    const beforeVersion = before.accessVersion ?? 0;
 
     const setRes = await fetch(policyUrl(shareId), {
       method: "PUT",
@@ -1657,19 +1680,25 @@ describe("owner 管理 политики share（owner-credential, без ста�
       body: JSON.stringify({ policy: "watch-only" }),
     });
     expect(setRes.status).toBe(200);
-    expect(((await setRes.json()) as { policy?: string }).policy).toBe(
-      "watch-only",
-    );
+    const setBody = (await setRes.json()) as {
+      policy?: string;
+      accessVersion?: number;
+    };
+    expect(setBody.policy).toBe("watch-only");
+    expect(setBody.accessVersion).toBeGreaterThan(beforeVersion);
 
-    // повторное чтение отдаёт новое значение (источник истины — релей)
+    // повторное чтение отдаёт новое значение и выросшую версию ACL
     const readRes = await fetch(policyUrl(shareId), {
       headers: ownerHeaders(),
     });
-    expect(((await readRes.json()) as { policy?: string }).policy).toBe(
-      "watch-only",
-    );
+    const readBody = (await readRes.json()) as {
+      policy?: string;
+      accessVersion?: number;
+    };
+    expect(readBody.policy).toBe("watch-only");
+    expect(readBody.accessVersion).toBe(setBody.accessVersion);
 
-    // enforcement: интерактивный op дропается, кадр не форвардится (туннеля нет)
+    // enforcement: интерактивный op дропается, чтение потока проходит
     const rpcRes = await fetch(`${baseUrl}/__share/rpc?shareId=${shareId}`, {
       method: "POST",
       headers: {
@@ -1680,6 +1709,21 @@ describe("owner 管理 политики share（owner-credential, без ста�
     });
     expect(rpcRes.status).toBe(403);
     expect(await rpcRes.json()).toEqual({ error: "watch_only_denied" });
+
+    const streamRes = await fetch(`${baseUrl}/__share/rpc?shareId=${shareId}`, {
+      method: "POST",
+      headers: {
+        cookie: `relay_viewer_session=${viewerCookie}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        op: "stream-open",
+        id: 1,
+        endpoint: "session/events",
+        payload: {},
+      }),
+    });
+    expect(streamRes.status).toBe(200);
 
     // аудит с атрибуцией инициатора (owner)
     const events = relay.stores.audit.listByShare(shareId);
@@ -1757,6 +1801,213 @@ describe("owner 管理 политики share（owner-credential, без ста�
       body: JSON.stringify({ policy: "watch-only" }),
     });
     expect(missing.status).toBe(404);
+  });
+
+  it("GET без credential — 401, GET чужим owner — 403", async () => {
+    const shareId = "owner-policy-read-other";
+    relay.stores.owners.upsert({
+      ownerId: "mallory",
+      subjectId: "mallory",
+      displayName: "Mallory",
+      providerId: "relay",
+      tenantId: "default",
+    });
+    relay.stores.shares.claim(shareId, "mallory", Date.now());
+
+    const noCred = await fetch(policyUrl(shareId));
+    expect(noCred.status).toBe(401);
+    expect(await noCred.json()).toEqual({ error: "owner-credential-required" });
+
+    const foreign = await fetch(policyUrl(shareId), {
+      headers: ownerHeaders(),
+    });
+    expect(foreign.status).toBe(403);
+    expect(await foreign.json()).toEqual({ error: "not-share-owner" });
+  });
+
+  it("просроченный owner-credential — 401 на чтении и записи", async () => {
+    const expiresAt = Date.now() - 60_000;
+    const expired = issueCredential({
+      payload: { subjectId: "alice", displayName: "Alice", expiresAt },
+      secret: relay.config.signingSecret,
+    });
+    relay.stores.owners.saveCredential({
+      credentialHash: hashToken(expired),
+      ownerId: "alice",
+      expiresAt,
+      revoked: false,
+    });
+    const headers = {
+      "x-liveshare-owner-credential": expired,
+      "content-type": "application/json",
+    };
+    const put = await fetch(policyUrl("any-share"), {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ policy: "watch-only" }),
+    });
+    expect(put.status).toBe(401);
+    expect(await put.json()).toEqual({ error: "owner-credential-required" });
+    const get = await fetch(policyUrl("any-share"), { headers });
+    expect(get.status).toBe(401);
+  });
+
+  it("отозванный owner-credential — 401 на чтении и записи", async () => {
+    const expiresAt = Date.now() + 3_600_000;
+    const revoked = issueCredential({
+      payload: { subjectId: "alice", displayName: "Alice", expiresAt },
+      secret: relay.config.signingSecret,
+    });
+    relay.stores.owners.saveCredential({
+      credentialHash: hashToken(revoked),
+      ownerId: "alice",
+      expiresAt,
+      revoked: false,
+    });
+    relay.stores.owners.revokeCredential(hashToken(revoked));
+    const headers = {
+      "x-liveshare-owner-credential": revoked,
+      "content-type": "application/json",
+    };
+    const put = await fetch(policyUrl("any-share"), {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ policy: "watch-only" }),
+    });
+    expect(put.status).toBe(401);
+    const get = await fetch(policyUrl("any-share"), { headers });
+    expect(get.status).toBe(401);
+  });
+
+  it("viewer-cookie без owner-credential — 401 на чтении и записи", async () => {
+    const headers = {
+      cookie: `relay_viewer_session=${viewerCookie}`,
+      "content-type": "application/json",
+    };
+    const put = await fetch(policyUrl("any-share"), {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ policy: "watch-only" }),
+    });
+    expect(put.status).toBe(401);
+    expect(await put.json()).toEqual({ error: "owner-credential-required" });
+    const get = await fetch(policyUrl("any-share"), { headers });
+    expect(get.status).toBe(401);
+  });
+
+  it("чужой stopped/expired шар — 403 (владение проверяется раньше статуса)", async () => {
+    relay.stores.owners.upsert({
+      ownerId: "mallory",
+      subjectId: "mallory",
+      displayName: "Mallory",
+      providerId: "relay",
+      tenantId: "default",
+    });
+
+    const stoppedId = "owner-policy-foreign-stopped";
+    relay.stores.shares.claim(stoppedId, "mallory", Date.now());
+    expect(relay.stores.shares.stop(stoppedId, "mallory")).toBe(true);
+    const stoppedPut = await fetch(policyUrl(stoppedId), {
+      method: "PUT",
+      headers: { ...ownerHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({ policy: "watch-only" }),
+    });
+    expect(stoppedPut.status).toBe(403);
+    expect(await stoppedPut.json()).toEqual({ error: "not-share-owner" });
+
+    const expiredId = "owner-policy-foreign-expired";
+    relay.stores.shares.claim(expiredId, "mallory", Date.now());
+    relay.stores.shares.create({
+      shareId: expiredId,
+      ownerId: "mallory",
+      sessionId: "s-exp",
+      sessionTitle: "Expired",
+      accessMode: "open",
+      sessionMode: "view",
+      policy: "interactive",
+      allowsFork: false,
+      allowedSubjectIds: [],
+      expiresAt: Date.now() - 60_000,
+      stopped: false,
+      createdAt: Date.now(),
+      accessVersion: 1,
+    });
+    const expiredPut = await fetch(policyUrl(expiredId), {
+      method: "PUT",
+      headers: { ...ownerHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({ policy: "watch-only" }),
+    });
+    expect(expiredPut.status).toBe(403);
+    expect(await expiredPut.json()).toEqual({ error: "not-share-owner" });
+  });
+
+  it("свой stopped шар — PUT 410, GET 200", async () => {
+    const shareId = "owner-policy-own-stopped";
+    const gatewayToken = "gateway-owner-policy-own-stopped";
+    await registerTunnel(shareId, gatewayToken);
+    const stop = await fetch(
+      `${baseUrl}/__liveshare/share?shareId=${shareId}`,
+      {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${gatewayToken}` },
+      },
+    );
+    expect(stop.status).toBe(200);
+
+    const put = await fetch(policyUrl(shareId), {
+      method: "PUT",
+      headers: { ...ownerHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({ policy: "watch-only" }),
+    });
+    expect(put.status).toBe(410);
+    expect(await put.json()).toEqual({ error: "share-stopped" });
+
+    const get = await fetch(policyUrl(shareId), { headers: ownerHeaders() });
+    expect(get.status).toBe(200);
+    const body = (await get.json()) as {
+      shareId?: string;
+      policy?: string;
+      accessVersion?: number;
+    };
+    expect(body.shareId).toBe(shareId);
+    expect(body.policy).toBe("interactive");
+    expect(typeof body.accessVersion).toBe("number");
+  });
+
+  it("свой expired шар — PUT 410, GET 200", async () => {
+    const shareId = "owner-policy-own-expired";
+    await registerTunnel(
+      shareId,
+      "gateway-owner-policy-own-expired",
+      undefined,
+      { expiresAt: new Date(Date.now() - 60_000).toISOString() },
+    );
+    const put = await fetch(policyUrl(shareId), {
+      method: "PUT",
+      headers: { ...ownerHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({ policy: "watch-only" }),
+    });
+    expect(put.status).toBe(410);
+    expect(await put.json()).toEqual({ error: "share-expired" });
+
+    const get = await fetch(policyUrl(shareId), { headers: ownerHeaders() });
+    expect(get.status).toBe(200);
+    expect(((await get.json()) as { policy?: string }).policy).toBe(
+      "interactive",
+    );
+  });
+
+  it("неподдерживаемый метод — 405", async () => {
+    const post = await fetch(policyUrl("any-share"), {
+      method: "POST",
+      headers: ownerHeaders(),
+    });
+    expect(post.status).toBe(405);
+    const del = await fetch(policyUrl("any-share"), {
+      method: "DELETE",
+      headers: ownerHeaders(),
+    });
+    expect(del.status).toBe(405);
   });
 
   it("ACL-снимок /__liveshare/requests содержит policy (additive)", async () => {

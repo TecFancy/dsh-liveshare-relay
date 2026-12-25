@@ -189,7 +189,7 @@ export class AdminService {
    *
    * Валидация значения и запись в аудит живут здесь, чтобы CLI и админ-API
    * вели себя одинаково.
-   * @param shareId - 分享 id.
+   * @param shareId - id шара.
    * @param policyInput - `interactive` или `watch-only`.
    * @returns Результат операции.
    */
@@ -199,13 +199,14 @@ export class AdminService {
   ): AdminOutcome<{ readonly shareId: string; readonly policy: string }> {
     const policy = parseSharePolicy(policyInput);
     if (policy === undefined) return err("invalid-policy");
-    if (this.deps.shares.get(shareId) === undefined)
-      return err("share-not-found");
+    const share = this.deps.shares.get(shareId);
+    if (share === undefined) return err("share-not-found");
     this.deps.shares.setPolicy(shareId, policy);
     this.deps.audit.record({
       at: this.deps.now(),
       event: "share.policy.changed",
       shareId,
+      ownerId: share.ownerId,
       actorKey: "admin",
       outcome: "ok",
       detail: `policy=${policy}`,
@@ -218,7 +219,7 @@ export class AdminService {
    *
    * Операция только читает, поэтому аудит не пишется. Возвращает `share-not-found`
    * для неизвестного шара — та же семантика, что и у `setSharePolicy`.
-   * @param shareId - 分享 id.
+   * @param shareId - id шара.
    * @returns Политика шара и версия ACL.
    */
   getSharePolicy(shareId: string): AdminOutcome<{

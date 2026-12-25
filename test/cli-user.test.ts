@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { openStores, type Stores } from "../src/store/index.js";
 import { runUserCommand } from "../src/cli/user.js";
 import { runShareCommand } from "../src/cli/share.js";
+import { runCli } from "../src/cli/index.js";
 import { bootstrapUsersFromYaml } from "../src/auth/import.js";
 
 describe("runUserCommand", () => {
@@ -209,5 +210,75 @@ describe("runShareCommand", () => {
 
   it("show-policy без аргументов возвращает код 2 (usage)", async () => {
     expect(await runShareCommand("show-policy", [], stores)).toBe(2);
+  });
+});
+
+describe("runCli (группа share)", () => {
+  it("show-policy и set-policy работают через RELAY_DATABASE_PATH", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "relay-cli-share-"));
+    const dbPath = join(dir, "relay.db");
+    const prev = process.env["RELAY_DATABASE_PATH"];
+    try {
+      const seed = openStores(dbPath);
+      try {
+        seed.owners.upsert({
+          ownerId: "owner-1",
+          subjectId: "sub-1",
+          displayName: "Owner",
+          providerId: "relay",
+          tenantId: "default",
+        });
+        seed.shares.create({
+          shareId: "share-1",
+          ownerId: "owner-1",
+          sessionId: "s1",
+          sessionTitle: "T",
+          accessMode: "open",
+          sessionMode: "view",
+          policy: "interactive",
+          allowsFork: false,
+          allowedSubjectIds: [],
+          expiresAt: undefined,
+          stopped: false,
+          createdAt: 1_000,
+          accessVersion: 1,
+        });
+      } finally {
+        seed.db.close();
+      }
+      process.env["RELAY_DATABASE_PATH"] = dbPath;
+
+      expect(await runCli(["share", "show-policy", "share-1"])).toBe(0);
+      expect(await runCli(["share", "set-policy", "share-1", "watch-only"])).toBe(
+        0,
+      );
+
+      const check = openStores(dbPath);
+      try {
+        expect(check.shares.get("share-1")?.policy).toBe("watch-only");
+      } finally {
+        check.db.close();
+      }
+      expect(await runCli(["share", "show-policy", "share-1"])).toBe(0);
+    } finally {
+      if (prev === undefined) delete process.env["RELAY_DATABASE_PATH"];
+      else process.env["RELAY_DATABASE_PATH"] = prev;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("неизвестная группа — код 2 и usage в stderr (без открытия БД)", async () => {
+    const original = process.stderr.write;
+    let written = "";
+    process.stderr.write = ((chunk: unknown): boolean => {
+      written += String(chunk);
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      expect(await runCli(["bogus"])).toBe(2);
+    } finally {
+      process.stderr.write = original;
+    }
+    expect(written).toContain("relay share show-policy");
   });
 });

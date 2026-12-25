@@ -201,8 +201,9 @@ function handleRequests(
     sendJson(res, 410, { error: "share-expired" });
     return;
   }
-  // 扁平 ACL 对象，不嵌套。`policy` 是 additive 字段：owner-хост 用已有 маршрут
-  // 读取当前政治（与 owner-эндпоинтом `GET /__liveshare/share/policy` 同源）。
+  // 扁平 ACL 对象，不嵌套。`policy` 是 additive 字段：owner-хост читает текущую
+  // политику уже существующим маршрутом (источник тот же, что у
+  // `GET /__liveshare/share/policy`).
   sendJson(res, 200, {
     version: share.accessVersion,
     accessMode: share.accessMode,
@@ -625,7 +626,9 @@ async function handleLoginPoll(
  * Обработать `GET /__liveshare/share/policy`: прочитать политику шара от имени owner.
  *
  * Аутентификация — owner credential (подпись + срок + отзыв); политику может читать
- * только владелец шара. Несуществующий шар — 404, чужой — 403.
+ * только владелец шара. Несуществующий шар — 404, чужой — 403. `stopped`/`expired`
+ * чтение не блокируют: `410` отдаёт только `PUT`, а `GET` возвращает сохранённую
+ * политику любого существующего своего шара.
  */
 function handleGetSharePolicy(
   req: IncomingMessage,
@@ -662,7 +665,10 @@ function handleGetSharePolicy(
 /**
  * Обработать `PUT /__liveshare/share/policy`: сменить политику шара от имени owner.
  *
- * Владение проверяется атомарно в `setPolicyByOwner`; изменение атрибутируется
+ * Порядок проверок: `401` (нет/невалиден/просрочен/отозван credential) → `404`
+ * (пустой или неизвестный shareId) → `400` (невалидное тело/политика) → `403`
+ * (чужой owner) → `410` (`share-stopped` / `share-expired`, только свой шар).
+ * Владение перепроверяется атомарно в `setPolicyByOwner`; изменение атрибутируется
  * в аудите (`share.policy.changed`, actorKey = ownerId). Статический management-токен
  * не используется — только owner credential.
  */
@@ -707,6 +713,11 @@ async function handleSetSharePolicy(
     sendJson(res, 404, { error: "share-not-found" });
     return;
   }
+  // Владение — до stopped/expired: чужой owner не должен узнавать статус чужого шара.
+  if (share.ownerId !== ownerId) {
+    sendJson(res, 403, { error: "not-share-owner" });
+    return;
+  }
   if (share.stopped) {
     sendJson(res, 410, { error: "share-stopped" });
     return;
@@ -715,11 +726,16 @@ async function handleSetSharePolicy(
     sendJson(res, 410, { error: "share-expired" });
     return;
   }
-  if (share.ownerId !== ownerId) {
+  if (!deps.stores.shares.setPolicyByOwner(shareId, ownerId, policy)) {
+    // Гонка: шар удалён или переприсвоен между get() и UPDATE — не отдаём 200 и не пишем аудит.
+    const current = deps.stores.shares.get(shareId);
+    if (current === undefined) {
+      sendJson(res, 404, { error: "share-not-found" });
+      return;
+    }
     sendJson(res, 403, { error: "not-share-owner" });
     return;
   }
-  deps.stores.shares.setPolicyByOwner(shareId, ownerId, policy);
   const updated = deps.stores.shares.get(shareId);
   deps.stores.audit.record({
     at: deps.now(),
@@ -733,7 +749,7 @@ async function handleSetSharePolicy(
   sendJson(res, 200, {
     shareId,
     policy,
-    accessVersion: updated?.accessVersion ?? share.accessVersion,
+    accessVersion: updated?.accessVersion ?? share.accessVersion + 1,
   });
 }
 

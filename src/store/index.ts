@@ -439,9 +439,9 @@ export class ShareStore {
    *
    * Не привязано к owner: это админская операция релея. Версию ACL увеличиваем,
    * чтобы owner при следующем чтении ACL увидел изменение.
-   * @param shareId - 分享 id。
-   * @param policy - новая политика。
-   * @returns 是否更新了一个存在的分享。
+   * @param shareId - id шара.
+   * @param policy - новая политика.
+   * @returns true, если шар существует и обновлён.
    */
   setPolicy(shareId: string, policy: SharePolicy): boolean {
     const result = this.db
@@ -458,10 +458,10 @@ export class ShareStore {
    * Владение проверяется атомарно в самом `UPDATE` (`WHERE share_id = ? AND owner_id = ?`),
    * поэтому между «прочитали шар» и «записали политику» нельзя подменить владельца.
    * Версию ACL увеличиваем, чтобы owner при следующем чтении увидел изменение.
-   * @param shareId - 分享 id。
-   * @param ownerId - вызывающий владелец; должен совпадать с `shares.owner_id`。
-   * @param policy - новая политика。
-   * @returns 是否更新了一个存在的、 принадлежащего этому owner шара。
+   * @param shareId - id шара.
+   * @param ownerId - вызывающий владелец; должен совпадать с `shares.owner_id`.
+   * @param policy - новая политика.
+   * @returns true, если шар существует и принадлежит этому owner.
    */
   setPolicyByOwner(
     shareId: string,

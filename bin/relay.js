@@ -3,8 +3,9 @@
  * CLI entry for `dsh-liveshare-relay`.
  *
  * Configuration is entirely environment variables (see README). This wrapper only adds the
- * two conveniences a published package needs: `--help` / `--version`, and a password-hash
- * helper for users.yaml, before handing control to the compiled server.
+ * conveniences a published package needs before handing control to the compiled server:
+ * `--help` / `--version`, a password-hash helper for users.yaml, and the local CLI groups
+ * (`user`, `share`) that work on the SQLite store without starting the server.
  */
 import { readFileSync } from "node:fs";
 
@@ -17,6 +18,7 @@ Usage:
   dsh-liveshare-relay hash-password <password>
                                       print a users.yaml password hash (scrypt)
   dsh-liveshare-relay user <command>  manage users in the SQLite store
+  dsh-liveshare-relay share <command> manage share policy in the SQLite store
 
 User commands:
   user add <id> [--password <p>] [--display-name <n>] [--role <role>...]
@@ -28,6 +30,10 @@ User commands:
   user enable <id>
   user import <path>
   user export <path>
+
+Share commands:
+  share set-policy <shareId> watch-only|interactive
+  share show-policy <shareId>
 
 Required environment:
   RELAY_SIGNING_SECRET    base64url secret, >= 32 bytes, signs owner credentials
@@ -79,7 +85,9 @@ if (argv[0] === "hash-password") {
   process.exit(0);
 }
 
-if (argv[0] === "user") {
+// Любая позиционная команда (`user`, `share`, …) уходит в локальный CLI.
+// Неизвестная команда получает usage и код 2 от runCli, а не стартует сервер.
+if (argv.length > 0 && !argv[0].startsWith("-")) {
   const { runCli } = await import("../lib/cli/index.js");
   process.exit(await runCli(argv));
 }

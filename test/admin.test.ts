@@ -287,6 +287,89 @@ describe("admin HTTP API", () => {
     });
     expect(res.status).toBe(200);
   });
+
+  /** Создать шар в БД запущенного релея (owner-рекорд + shares.create). */
+  const seedShare = (shareId: string): void => {
+    const { stores } = running.relay;
+    stores.owners.upsert({
+      ownerId: "owner-1",
+      subjectId: "owner-1",
+      displayName: "Owner",
+      providerId: "relay",
+      tenantId: "default",
+    });
+    stores.shares.create({
+      shareId,
+      ownerId: "owner-1",
+      sessionId: "s1",
+      sessionTitle: "T",
+      accessMode: "open",
+      sessionMode: "view",
+      policy: "interactive",
+      allowsFork: false,
+      allowedSubjectIds: [],
+      expiresAt: undefined,
+      stopped: false,
+      createdAt: 1_000,
+      accessVersion: 1,
+    });
+  };
+
+  it("PUT /shares/:id/policy меняет политику и атрибутирует аудит owner-ом", async () => {
+    const shareId = "admin-policy-1";
+    seedShare(shareId);
+    const res = await fetch(
+      `${running.baseUrl}/__liveshare/admin/shares/${shareId}/policy`,
+      {
+        method: "PUT",
+        headers: { ...authHeader, "content-type": "application/json" },
+        body: JSON.stringify({ policy: "watch-only" }),
+      },
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      shareId,
+      policy: "watch-only",
+    });
+    expect(running.relay.stores.shares.get(shareId)?.policy).toBe("watch-only");
+
+    const changed = running.relay.stores.audit
+      .listByShare(shareId)
+      .find((event) => event["event"] === "share.policy.changed");
+    expect(changed?.["actor_key"]).toBe("admin");
+    expect(changed?.["owner_id"]).toBe("owner-1");
+  });
+
+  it("PUT /shares/:id/policy: без токена 401, неизвестный шар 404, невалидная политика 400", async () => {
+    const shareId = "admin-policy-2";
+    seedShare(shareId);
+    const url = `${running.baseUrl}/__liveshare/admin/shares/${shareId}/policy`;
+    const noToken = await fetch(url, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ policy: "watch-only" }),
+    });
+    expect(noToken.status).toBe(401);
+
+    const missing = await fetch(
+      `${running.baseUrl}/__liveshare/admin/shares/nope/policy`,
+      {
+        method: "PUT",
+        headers: { ...authHeader, "content-type": "application/json" },
+        body: JSON.stringify({ policy: "watch-only" }),
+      },
+    );
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toEqual({ error: "share-not-found" });
+
+    const bad = await fetch(url, {
+      method: "PUT",
+      headers: { ...authHeader, "content-type": "application/json" },
+      body: JSON.stringify({ policy: "read-only" }),
+    });
+    expect(bad.status).toBe(400);
+    expect(await bad.json()).toEqual({ error: "invalid-policy" });
+  });
 });
 
 describe("admin HTTP API без токена", () => {
