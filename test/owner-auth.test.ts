@@ -9,6 +9,7 @@
 
 import { describe, expect, it, beforeEach } from "vitest";
 import { randomBytes } from "node:crypto";
+import type { IncomingMessage } from "node:http";
 import { openStores, type Stores } from "../src/store/index.js";
 import { OwnerAuthService, pkceChallenge } from "../src/owner/auth-code.js";
 import {
@@ -17,6 +18,15 @@ import {
   RegistrationRejected,
 } from "../src/owner/registration.js";
 import { verifyCredential, decodeCredential } from "../src/auth/credential.js";
+import {
+  currentOwnerId,
+  ensureOwnerRecord,
+  type LoginDeps,
+} from "../src/owner/login.js";
+import { UserDirectory, type UserRole } from "../src/auth/users.js";
+import { SessionService, COOKIE_NAMES } from "../src/auth/session.js";
+import { AuthRegistry } from "../src/auth/providers/registry.js";
+import { RateLimiter } from "../src/auth/rate-limit.js";
 
 const secret = randomBytes(32);
 let stores: Stores;
@@ -543,5 +553,85 @@ describe("owner login polling", () => {
     });
     // Просроченные попытки квоту не держат: через пять минут слоты снова есть.
     expect(service.beginPoll({ ...request, state: "later" }, 300_001)).toBe(true);
+  });
+});
+
+describe("owner session и запись owner'а", () => {
+  const now = 5_000;
+
+  function ownerRequest(token: string | undefined): IncomingMessage {
+    const cookie =
+      token === undefined ? undefined : `${COOKIE_NAMES.owner}=${token}`;
+    return {
+      headers: cookie === undefined ? {} : { cookie },
+    } as unknown as IncomingMessage;
+  }
+
+  function loginDeps(): LoginDeps & { readonly owners: Stores["owners"] } {
+    return {
+      users: new UserDirectory(stores.users),
+      auth: new AuthRegistry([]),
+      sessions: new SessionService(stores.sessions, 3_600_000),
+      limiter: new RateLimiter(10, 60_000),
+      trustProxy: false,
+      publicUrl: "https://relay.example",
+      now: () => now,
+      owners: stores.owners,
+    };
+  }
+
+  function addUser(
+    userId: string,
+    roles: readonly UserRole[],
+    disabled = false,
+  ): void {
+    stores.users.create({
+      userId,
+      subjectId: `${userId}-subject`,
+      displayName: userId,
+      passwordHash: undefined,
+      roles,
+      disabled,
+      now,
+    });
+  }
+
+  it("действующая owner-сессия даёт userId, чужая или пустая — нет", () => {
+    addUser("real-owner", ["owner"]);
+    const login = loginDeps();
+    const session = login.sessions.issue("real-owner", "owner", now);
+    expect(currentOwnerId(ownerRequest(session.token), login)).toBe(
+      "real-owner",
+    );
+    expect(currentOwnerId(ownerRequest(undefined), login)).toBeUndefined();
+    expect(currentOwnerId(ownerRequest("not-a-session"), login)).toBeUndefined();
+  });
+
+  it("отключённый, забаненный, разжалованный и удалённый owner сессии не имеют", () => {
+    addUser("off-owner", ["owner"], true);
+    addUser("banned-owner", ["owner", "banned"]);
+    addUser("demoted-owner", ["viewer"]);
+    const login = loginDeps();
+    // Строки сессий живые (issue их не проверяет) — отказ идёт по capability,
+    // а не только по чистке сессий в store.
+    for (const userId of ["off-owner", "banned-owner", "demoted-owner", "ghost"]) {
+      const session = login.sessions.issue(userId, "owner", now);
+      expect(currentOwnerId(ownerRequest(session.token), login)).toBeUndefined();
+    }
+  });
+
+  it("ensureOwnerRecord не заводит запись owner'а для отключённого и забаненного", () => {
+    addUser("off-owner", ["owner"], true);
+    addUser("banned-owner", ["owner", "banned"]);
+    addUser("real-owner", ["owner"]);
+    const login = loginDeps();
+    expect(ensureOwnerRecord("off-owner", login)).toBeUndefined();
+    expect(ensureOwnerRecord("banned-owner", login)).toBeUndefined();
+    expect(ensureOwnerRecord("nobody", login)).toBeUndefined();
+    expect(stores.owners.get("off-owner")).toBeUndefined();
+    expect(stores.owners.get("banned-owner")).toBeUndefined();
+    // Рабочий owner запись получает.
+    expect(ensureOwnerRecord("real-owner", login)).toBe("real-owner");
+    expect(stores.owners.get("real-owner")?.ownerId).toBe("real-owner");
   });
 });

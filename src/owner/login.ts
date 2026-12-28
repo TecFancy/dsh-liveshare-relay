@@ -53,7 +53,9 @@ export function currentOwnerId(
   if (token === "") return undefined;
   const record = deps.sessions.verify(token, "owner", deps.now());
   if (record === undefined) return undefined;
-  // 必须是 owner-способный аккаунт (capability выводится из ролей)
+  // 必须是 owner-способный аккаунт (capability выводится из ролей).
+  // Отключённый или удалённый пользователь прав не имеет: `capabilitiesOf`
+  // отдаёт пустую матрицу, поэтому живая строка сессии его не выручает.
   if (!deps.users.capabilitiesOf(record.userId).canAuthorizeHost)
     return undefined;
   return record.userId;
@@ -74,7 +76,13 @@ export function ensureOwnerRecord(
   deps: LoginDeps & { readonly owners: import("../store/index.js").OwnerStore },
 ): string | undefined {
   const user = deps.users.find(userId);
-  if (user === undefined || !deps.users.capabilitiesOf(userId).canAuthorizeHost)
+  // Отключённый аккаунт — не owner: проверяем явно, а не только через
+  // capability, чтобы `owners` не получил запись-цель для авторизации хоста.
+  if (
+    user === undefined ||
+    user.disabled ||
+    !deps.users.capabilitiesOf(userId).canAuthorizeHost
+  )
     return undefined;
   deps.owners.upsert({
     ownerId: user.userId,
