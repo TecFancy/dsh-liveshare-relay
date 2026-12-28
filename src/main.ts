@@ -622,13 +622,23 @@ export function createRelay(config: RelayConfig): Relay {
         streams,
         now,
         policyNow: () => {
+          // Читатель тоже перепроверяется: пока читалось тело, зрителя могли
+          // забанить/отключить/удалить или погасить его сессию. Одного
+          // `watchOnly` тут мало — он дропает только интерактив, а `canView`
+          // у забаненного уже нет, поэтому read-only вызовы (`/api/session/state`)
+          // иначе ушли бы владельцу после отзыва.
+          const current = viewerPrincipalOf(req);
+          if (current === undefined) return undefined;
+          // Сессия обязана указывать на того же пользователя, от имени которого
+          // уже посчитан `actor`: ACL ниже проверяется именно для `actor`.
+          if (current.userId !== principal.userId) return undefined;
           const fresh = checkAccess(stores.shares.get(shareId), actor, now());
           if (!fresh.ok) return undefined;
           return {
             policy: fresh.share.policy,
             watchOnly: effectiveWatchOnly(
               fresh.share.policy,
-              users.capabilitiesOf(principal.userId).canInteract,
+              users.capabilitiesOf(current.userId).canInteract,
             ),
           };
         },

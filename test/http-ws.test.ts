@@ -2644,4 +2644,60 @@ describe("отзыв доступа на лету: capability и снимок п
     });
     expect(frames).toEqual([]);
   });
+
+  it("ban на середине чтения тела: read-only call не доходит до владельца", async () => {
+    const cookie = await createViewer("frank", "frank-password-789");
+    const shareId = "share-ban-mid-body";
+    const frames: string[] = [];
+    await registerTunnel(
+      shareId,
+      "gateway-ban-mid-body",
+      undefined,
+      undefined,
+      (frame) => {
+        frames.push(`${frame.body?.op ?? ""} ${frame.body?.path ?? ""}`);
+        return { status: 200, body: { ok: true } };
+      },
+    );
+    // Чтение сессии разрешено даже в watch-only, поэтому одного `watchOnly` от
+    // забаненного мало: право смотреть (`canView`) проверяется заново.
+    const payload = JSON.stringify({
+      op: "call",
+      path: "/api/session/state",
+      body: {},
+    });
+    const res = await rpcSplit(shareId, cookie, payload, () => {
+      relay.stores.users.setRoles("frank", ["banned"], Date.now());
+    });
+    expect(res.status).toBe(403);
+    expect(JSON.parse(res.body)).toEqual({ error: "access-revoked" });
+    expect(frames).toEqual([]);
+  });
+
+  it("disable на середине чтения тела: сессия гаснет, read-only call отклоняется", async () => {
+    const cookie = await createViewer("gina", "gina-password-789");
+    const shareId = "share-disable-mid-body";
+    const frames: string[] = [];
+    await registerTunnel(
+      shareId,
+      "gateway-disable-mid-body",
+      undefined,
+      undefined,
+      (frame) => {
+        frames.push(`${frame.body?.op ?? ""} ${frame.body?.path ?? ""}`);
+        return { status: 200, body: { ok: true } };
+      },
+    );
+    const payload = JSON.stringify({
+      op: "call",
+      path: "/api/session/state",
+      body: {},
+    });
+    const res = await rpcSplit(shareId, cookie, payload, () => {
+      relay.stores.users.updateProfile("gina", { disabled: true }, Date.now());
+    });
+    expect(res.status).toBe(403);
+    expect(JSON.parse(res.body)).toEqual({ error: "access-revoked" });
+    expect(frames).toEqual([]);
+  });
 });

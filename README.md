@@ -388,8 +388,9 @@ WebSocket upgrades are forwarded (Caddy does this by default).
 - **Viewer reads are re-authorized per request**; stopping a share or revoking a viewer takes effect
   immediately on the next call. The capability check (`canView`, `canInteract`) is repeated on every
   request, so disabling, banning or deleting an account cuts off its live sessions at once, and the
-  watch-only decision is re-taken *after* the request body has been read, so a policy flip from the
-  CLI or the admin API is honoured for the very next frame.
+  watch-only decision is re-taken *after* the request body has been read — together with the viewer
+  session and `canView` — so a policy flip from the CLI or the admin API, or a ban that lands while
+  the body is still on the wire, is honoured before the frame is forwarded.
 - **Bounded resources** keep a hostile viewer from growing the relay's memory or owning unlimited
   owner-side streams.
 - The relay is not a general-purpose proxy: only page assets (`index.html`, `assets/`, `plugins/`,
