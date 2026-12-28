@@ -357,7 +357,10 @@ The host exchanges the code at `/__liveshare/owner-credential` using PKCE. Older
 clients without `mode=poll` still receive the code through the browser opener.
 
 Route browser and host requests to the same relay process. Up to 1024 attempts live
-in memory. Restarting the process requires a new sign-in for unfinished attempts.
+in memory, at most 64 per owner: the client picks `state`, so without the per-owner cap a
+single signed-in account could fill the whole pool and make `beginPoll` refuse everyone
+else (`409 Authorization unavailable`). Restarting the process requires a new sign-in for
+unfinished attempts.
 Polling is bounded twice: 10 polls per second per attempt and 10 polls per second per owner across
 all of that owner's attempts (extra polls answer `503 {error:"retry-later"}` without invalidating the
 attempt), so opening more login forms does not multiply the load one client can cause.

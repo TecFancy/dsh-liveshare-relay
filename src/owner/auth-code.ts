@@ -68,6 +68,18 @@ interface OwnerPollBudget {
   polls: number;
 }
 
+/** Глобальный потолок числа живых попыток (по всем owner'ам). */
+const MAX_ATTEMPTS = 1024;
+
+/**
+ * Потолок попыток на одного owner'а.
+ *
+ * `state` выбирает клиент, поэтому без квоты один залогиненный аккаунт занимает
+ * весь общий пул (1024 формы) и `beginPoll` начинает отказывать всем остальным.
+ * 1024 / 64 = 16 owner'ов помещаются в общий потолок целиком.
+ */
+const MAX_ATTEMPTS_PER_OWNER = 64;
+
 /** owner 授权服务。 */
 export class OwnerAuthService {
   // Keep plaintext out of SQLite. Only an authenticated authorization page allocates a slot.
@@ -76,20 +88,37 @@ export class OwnerAuthService {
    * Суммарный бюджет поллинга на owner'а.
    *
    * Лимит на попытку (`attempt.polls`) не мешает плодить сами попытки: `beginPoll`
-   * пускает до 1024 штук, и каждая поллит независимо. Без бюджета на owner'а один
-   * клиент удесятеряет нагрузку и обходит лимит, просто открыв больше форм.
+   * пускает до `MAX_ATTEMPTS_PER_OWNER` живых попыток на owner'а, и каждая поллит
+   * независимо. Без бюджета на owner'а один клиент удесятеряет нагрузку и обходит
+   * лимит, просто открыв больше форм.
    */
   private readonly ownerPolls = new Map<string, OwnerPollBudget>();
 
   beginPoll(request: PollRequest, now: number): boolean {
     const current = this.attempts.get(request.state);
     if (current && current.expiresAt > now) return matches(current.request, request);
-    if (this.attempts.size >= 1024) {
+    // Квота на owner'а до общей проверки: один аккаунт не выедает весь пул.
+    if (this.liveAttemptsOf(request.ownerId, now) >= MAX_ATTEMPTS_PER_OWNER) return false;
+    if (this.attempts.size >= MAX_ATTEMPTS) {
       this.pruneAttempts(now);
-      if (this.attempts.size >= 1024) return false;
+      if (this.attempts.size >= MAX_ATTEMPTS) return false;
     }
     this.attempts.set(request.state, { request, expiresAt: now + 5 * 60_000, windowStart: now, polls: 0 });
     return true;
+  }
+
+  /**
+   * Сколько живых попыток у owner'а (просроченные не считаем).
+   * @param ownerId - id owner'а из аутентифицированной сессии.
+   * @param now - текущее время.
+   * @returns число попыток, ещё не истёкших на `now`.
+   */
+  private liveAttemptsOf(ownerId: string, now: number): number {
+    let count = 0;
+    for (const attempt of this.attempts.values()) {
+      if (attempt.request.ownerId === ownerId && attempt.expiresAt > now) count += 1;
+    }
+    return count;
   }
 
   approvePoll(request: PollRequest, now: number): boolean {

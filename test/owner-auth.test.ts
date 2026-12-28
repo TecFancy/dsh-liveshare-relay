@@ -519,4 +519,29 @@ describe("owner login polling", () => {
       status: "pending",
     });
   });
+
+  it("не даёт одному owner'у занять весь пул попыток", () => {
+    let allocated = 0;
+    for (let i = 0; i < 1024; i++) {
+      if (!service.beginPoll({ ...request, state: `fill-${i}` }, 0)) break;
+      allocated++;
+    }
+    // Квота срабатывает раньше общего потолка, иначе один аккаунт отказывал бы
+    // в авторизации всем остальным.
+    expect(allocated).toBeGreaterThan(0);
+    expect(allocated).toBeLessThan(1024);
+    expect(service.beginPoll({ ...request, state: "fill-next" }, 0)).toBe(false);
+    // Отказанная попытка не появилась в пуле.
+    expect(service.poll("fill-next", request.instance, 1)).toEqual({
+      status: "expired",
+    });
+    // Чужой owner по-прежнему получает слоты.
+    const foreign = { ...request, state: "foreign-slot", ownerId: "other-owner" };
+    expect(service.beginPoll(foreign, 0)).toBe(true);
+    expect(service.poll(foreign.state, foreign.instance, 1)).toEqual({
+      status: "pending",
+    });
+    // Просроченные попытки квоту не держат: через пять минут слоты снова есть.
+    expect(service.beginPoll({ ...request, state: "later" }, 300_001)).toBe(true);
+  });
 });
