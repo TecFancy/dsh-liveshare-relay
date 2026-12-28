@@ -217,8 +217,9 @@ survives re-registrations):
 dsh-liveshare-relay share set-policy <shareId> watch-only|interactive
 ```
 
-Refused frames are audited (`viewer.frame.denied`; op and, for `call`, the path, plus
-type/user/share — no body contents) and rate limited per viewer
+Refused frames are audited (`viewer.frame.denied`; op and, for `call`, the normalized
+endpoint `/api/<endpoint>` — no query, fragment or body contents, and the detail is truncated —
+plus type/user/share) and rate limited per viewer
 (`RELAY_DENIED_FRAME_MAX_ATTEMPTS` / `RELAY_DENIED_FRAME_WINDOW_MS`).
 
 ### What the viewer sees under `watch-only`
@@ -297,7 +298,8 @@ included — authenticates the admin API, and an owner or viewer session cookie 
 With `RELAY_ADMIN_LOCALHOST_ONLY=true` (the default) the request must come from loopback; when
 `RELAY_TRUST_PROXY=true` the client named in `X-Forwarded-For` must be loopback as well, so a reverse
 proxy running on the same machine does not widen the boundary. Every action is written to the audit
-log.
+log, whose `detail` is also capped at 256 UTF-8 bytes in the store: a client-supplied string can
+never bloat an audit row (rows are kept for the retention period).
 
 | Method | Path | Purpose |
 |---|---|---|

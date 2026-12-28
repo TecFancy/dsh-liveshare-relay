@@ -1607,6 +1607,29 @@ describe("watch-only 过滤（политика шара и роль пользо
     expect(denied?.["outcome"]).toBe("denied");
   });
 
+  it("отказ с огромным query в path: в аудит попадает только эндпоинт", async () => {
+    const shareId = "share-wo-deny-path-audit";
+    await registerTunnel(
+      shareId,
+      "gateway-wo-deny-path-audit",
+      undefined,
+      { policy: "watch-only" },
+      () => ({ status: 200, body: { ok: true } }),
+    );
+    const res = await rpc(shareId, viewerCookie, {
+      op: "call",
+      // `path` — поле JSON-тела, а не строка запроса: лимиты request-target его
+      // не ограничивают, поэтому в аудит не должно уходить ничего, кроме эндпоинта.
+      path: `/api/session/prompt?x=${"a".repeat(1_000_000)}#frag`,
+      body: {},
+    });
+    expect(res.status).toBe(403);
+    const detail = relay.stores.audit
+      .listByShare(shareId)
+      .find((event) => event["event"] === "viewer.frame.denied")?.["detail"];
+    expect(detail).toBe("op=call path=/api/session/prompt");
+  });
+
   it("watch-only: отмена хода (call session/cancel) тоже дропается", async () => {
     const shareId = "share-wo-deny-cancel";
     const frames: string[] = [];

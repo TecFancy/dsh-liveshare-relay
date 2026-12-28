@@ -846,6 +846,40 @@ export class SessionStore {
   }
 }
 
+/**
+ * Предел длины `detail` в аудите, байт UTF-8.
+ *
+ * `detail` собирается из данных запроса (например, `path` из тела viewer-кадра),
+ * а не из строки запроса, поэтому лимиты HTTP request-target его не ограничивают:
+ * одна строка могла бы занимать мегабайты, а живут строки аудита 90 дней.
+ */
+const MAX_AUDIT_DETAIL_BYTES = 256;
+
+/** Маркер усечения `detail`. */
+const AUDIT_DETAIL_ELLIPSIS = "…";
+
+/**
+ * Обрезать `detail` до лимита в байтах UTF-8, не разрывая многобайтовый символ.
+ * @param detail - исходная строка (или undefined).
+ * @returns Усечённая строка с маркером `…` либо undefined.
+ */
+function clampAuditDetail(detail: string | undefined): string | undefined {
+  if (detail === undefined) return undefined;
+  if (Buffer.byteLength(detail, "utf8") <= MAX_AUDIT_DETAIL_BYTES) return detail;
+  const budget =
+    MAX_AUDIT_DETAIL_BYTES - Buffer.byteLength(AUDIT_DETAIL_ELLIPSIS, "utf8");
+  let out = "";
+  let used = 0;
+  // Идём по code point'ам: суррогатная пара и многобайтовый символ не рвутся.
+  for (const char of detail) {
+    const size = Buffer.byteLength(char, "utf8");
+    if (used + size > budget) break;
+    out += char;
+    used += size;
+  }
+  return `${out}${AUDIT_DETAIL_ELLIPSIS}`;
+}
+
 /** 审计日志。 */
 export class AuditStore {
   constructor(private readonly db: DatabaseSync) {}
@@ -872,7 +906,7 @@ export class AuditStore {
         event.shareId ?? null,
         event.actorKey ?? null,
         event.outcome,
-        event.detail ?? null,
+        clampAuditDetail(event.detail) ?? null,
       );
   }
 

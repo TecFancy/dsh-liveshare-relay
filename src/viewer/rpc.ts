@@ -10,7 +10,7 @@ import { readJson, sendJson, BodyTooLargeError } from "../http/index.js";
 import type { TunnelManager } from "../owner/tunnel.js";
 import type { AuditStore } from "../store/index.js";
 import type { RateLimiter } from "../auth/rate-limit.js";
-import { isReadOnlyViewerRequest } from "./policy.js";
+import { isReadOnlyViewerRequest, callEndpointOf } from "./policy.js";
 import type { ShareRpcActor } from "@deepseek-ai/dsh-experimental-liveshare-protocol";
 import {
   denyTexts,
@@ -139,8 +139,10 @@ export async function handleViewerRpc(
       shareId,
       actorKey: viewerKey,
       outcome: "denied",
-      // Только метаданные: имя op и путь вызова (без тела).
-      detail: op === "call" ? `op=call path=${path}` : `op=${op}`,
+      // Только метаданные: имя op и нормализованный эндпоинт вызова (без тела,
+      // query и fragment) — `path` приходит из JSON-тела, а не из строки запроса,
+      // поэтому его длину ничто, кроме нормализации, не ограничивает.
+      detail: op === "call" ? `op=call path=${auditCallPath(path)}` : `op=${op}`,
     });
     // Форма ошибки — `{ error: { code, message } }`: именно её читает carrier
     // (`viewer-carrier.ts`), и только такой `code` проходит его `codeShaped`.
@@ -235,6 +237,21 @@ export async function handleViewerRpc(
     }
     sendJson(res, 502, { error: "relay-unreachable" });
   }
+}
+
+/**
+ * `path` для записи в аудит отказа: только нормализованный эндпоинт `/api/<endpoint>`.
+ *
+ * Классификация отказа (`isInteractiveViewerCall`) и так смотрит только на
+ * эндпоинт, поэтому query, fragment, дубли слэшей и прочий клиентский текст в
+ * аудите не нужны: строка живёт 90 дней, а `path` из тела кадра может быть
+ * размером с весь лимит тела запроса.
+ * @param path - `path` из тела `call`.
+ * @returns Нормализованный путь либо `"?"`, если `/api/` в пути нет.
+ */
+function auditCallPath(path: string): string {
+  const endpoint = callEndpointOf(path);
+  return endpoint === undefined ? "?" : `/api/${endpoint}`;
 }
 
 /**

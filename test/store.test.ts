@@ -328,6 +328,38 @@ describe("AuditStore", () => {
     const events = stores.audit.listByShare("share-1");
     expect(events).toHaveLength(0);
   });
+
+  it("усекает слишком длинный detail: клиентский текст не раздувает БД", () => {
+    const long = "op=call path=/api/session/prompt?x=" + "я".repeat(2_000);
+    stores.audit.record({
+      at: 2_000,
+      event: "viewer.frame.denied",
+      shareId: "share-detail-long",
+      outcome: "denied",
+      detail: long,
+    });
+    const detail = stores.audit.listByShare("share-detail-long")[0]?.["detail"];
+    expect(typeof detail).toBe("string");
+    const text = detail as string;
+    expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(256);
+    // Маркер усечения на месте, а префикс — целые символы исходной строки:
+    // многобайтовый символ не разрезан пополам.
+    expect(text.endsWith("…")).toBe(true);
+    expect(long.startsWith(text.slice(0, -1))).toBe(true);
+  });
+
+  it("короткий detail сохраняется как есть", () => {
+    stores.audit.record({
+      at: 2_000,
+      event: "viewer.frame.denied",
+      shareId: "share-detail-short",
+      outcome: "denied",
+      detail: "op=call path=/api/session/prompt",
+    });
+    expect(
+      stores.audit.listByShare("share-detail-short")[0]?.["detail"],
+    ).toBe("op=call path=/api/session/prompt");
+  });
 });
 
 describe("ShareStore.claim（并发安全）", () => {
