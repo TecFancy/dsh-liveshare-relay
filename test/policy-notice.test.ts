@@ -10,7 +10,7 @@
  *    в тёмной теме получается белый текст на белой плашке (см. план 11).
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { injectHeadScripts } from "../src/viewer/page.js";
 import {
   denyTexts,
@@ -194,5 +194,223 @@ describe("injectHeadScripts", () => {
     expect(html.startsWith("<script>a()</script><script>b()</script>")).toBe(
       true,
     );
+  });
+});
+
+/** Баннер, который скрипт нарисовал в поддельном DOM. */
+interface FakeNotice {
+  readonly text: string;
+  readonly kind: string;
+}
+
+/** Управление поддельным DOM: контекст, события, задержанный `fetch`. */
+interface FakeDom {
+  /** Сколько раз скрипт сходил за `/__liveshare/context`. */
+  readonly calls: () => number;
+  /** Подменить отдаваемый контекст (watchOnly/policy). */
+  readonly setContext: (
+    watchOnly: boolean,
+    policy: "interactive" | "watch-only",
+  ) => void;
+  /** Задержать `fetch` до `release()` — проверяем «запрос в полёте». */
+  readonly hold: (on: boolean) => void;
+  readonly release: () => void;
+  readonly fireFocus: () => void;
+  readonly banner: () => FakeNotice | undefined;
+  readonly restore: () => void;
+}
+
+/**
+ * Мини-DOM для запуска сгенерированного скрипта баннера.
+ *
+ * jsdom в зависимостях нет, а скрипт трогает лишь несколько узлов и всего один
+ * эндпоинт, поэтому подделки хватает: `document.body`, `createElement` /
+ * `getElementById`, `window.addEventListener`, `getComputedStyle` и `fetch`.
+ */
+function installFakeDom(initial: {
+  watchOnly: boolean;
+  policy: "interactive" | "watch-only";
+}): FakeDom {
+  interface ElementStub {
+    id: string;
+    textContent: string;
+    style: Record<string, string>;
+    attrs: Record<string, string>;
+    parentNode: unknown;
+    setAttribute: (name: string, value: string) => void;
+    getBoundingClientRect: () => { height: number; bottom: number };
+  }
+
+  let context = { ...initial };
+  let hold = false;
+  const elements = new Map<string, ElementStub>();
+  const windowListeners = new Map<string, (() => void)[]>();
+  const calls: string[] = [];
+  const held: (() => void)[] = [];
+
+  const body = {
+    appendChild(el: ElementStub): ElementStub {
+      el.parentNode = body;
+      elements.set(el.id, el);
+      return el;
+    },
+    removeChild(el: ElementStub): ElementStub {
+      elements.delete(el.id);
+      el.parentNode = undefined;
+      return el;
+    },
+  };
+
+  const documentStub = {
+    documentElement: { lang: "en" },
+    body,
+    hidden: false,
+    createElement: (): ElementStub => ({
+      id: "",
+      textContent: "",
+      style: {},
+      attrs: {},
+      parentNode: undefined,
+      setAttribute(name: string, value: string): void {
+        this.attrs[name] = value;
+      },
+      // DSH-баннер состояния в поддельном DOM отсутствует.
+      getBoundingClientRect: () => ({ height: 0, bottom: 0 }),
+    }),
+    getElementById: (id: string): ElementStub | undefined => elements.get(id),
+    addEventListener: (): void => {},
+  };
+
+  const windowStub = {
+    addEventListener: (type: string, fn: () => void): void => {
+      const list = windowListeners.get(type) ?? [];
+      list.push(fn);
+      windowListeners.set(type, list);
+    },
+    getComputedStyle: () => ({ display: "none" }),
+  };
+
+  const fetchStub = (url: string): Promise<unknown> => {
+    calls.push(url);
+    const respond = (): Promise<unknown> =>
+      Promise.resolve({
+        status: 200,
+        json: () => Promise.resolve({ capabilities: { ...context } }),
+      });
+    if (!hold) return respond();
+    return new Promise((resolve) => {
+      held.push(() => resolve(respond()));
+    });
+  };
+
+  const stubs: Record<string, unknown> = {
+    document: documentStub,
+    window: windowStub,
+    fetch: fetchStub,
+  };
+  const target = globalThis as unknown as Record<string, unknown>;
+  const saved = new Map<string, unknown>();
+  for (const [key, value] of Object.entries(stubs)) {
+    saved.set(key, target[key]);
+    target[key] = value;
+  }
+
+  return {
+    calls: () => calls.length,
+    setContext: (watchOnly, policy) => {
+      context = { watchOnly, policy };
+    },
+    hold: (on) => {
+      hold = on;
+    },
+    release: () => {
+      held.shift()?.();
+    },
+    fireFocus: () => {
+      for (const fn of windowListeners.get("focus") ?? []) fn();
+    },
+    banner: () => {
+      const el = elements.get(VIEWER_POLICY_NOTICE_ID);
+      if (el === undefined) return undefined;
+      return {
+        text: el.textContent,
+        kind: el.attrs["data-liveshare-policy-notice"] ?? "",
+      };
+    },
+    restore: () => {
+      for (const [key, value] of saved) {
+        if (value === undefined) delete target[key];
+        else target[key] = value;
+      }
+    },
+  };
+}
+
+describe("viewerPolicyNoticeScript: троттлинг refresh", () => {
+  const script = viewerPolicyNoticeScript({
+    basePath: "",
+    shareId: "share-1",
+    policy: "watch-only",
+    watchOnly: true,
+  });
+
+  /** Дать промисам скрипта разрешиться (микрозадачи + нулевые таймеры). */
+  async function flush(): Promise<void> {
+    for (let i = 0; i < 4; i += 1) await vi.advanceTimersByTimeAsync(0);
+  }
+
+  it("focus внутри окна троттлинга взводит один хвостовой refresh на границе окна", async () => {
+    vi.useFakeTimers();
+    const dom = installFakeDom({ watchOnly: true, policy: "watch-only" });
+    try {
+      new Function(script)();
+      await flush();
+      expect(dom.calls()).toBe(1);
+      expect(dom.banner()?.kind).toBe("policy");
+
+      // Два focus подряд внутри окна: запросов нет, но события не теряются.
+      dom.fireFocus();
+      dom.fireFocus();
+      expect(dom.calls()).toBe(1);
+      dom.setContext(false, "interactive");
+      await vi.advanceTimersByTimeAsync(2_999);
+      expect(dom.calls()).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(dom.calls()).toBe(2);
+
+      // Хвостовой refresh сам перечитал контекст: баннер снят без нового focus.
+      await flush();
+      expect(dom.calls()).toBe(2);
+      expect(dom.banner()).toBeUndefined();
+    } finally {
+      dom.restore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("focus во время запроса добирается сразу после его завершения", async () => {
+    vi.useFakeTimers();
+    const dom = installFakeDom({ watchOnly: true, policy: "watch-only" });
+    try {
+      dom.hold(true);
+      new Function(script)();
+      expect(dom.calls()).toBe(1);
+
+      // Событие прилетело, пока стартовый запрос ещё в полёте.
+      dom.fireFocus();
+      dom.setContext(false, "interactive");
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(dom.calls()).toBe(1);
+
+      // Запрос завершился позже окна троттлинга — хвостовой уходит сразу.
+      dom.hold(false);
+      dom.release();
+      await flush();
+      expect(dom.calls()).toBe(2);
+      expect(dom.banner()).toBeUndefined();
+    } finally {
+      dom.restore();
+      vi.useRealTimers();
+    }
   });
 });

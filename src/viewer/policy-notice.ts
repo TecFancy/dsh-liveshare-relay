@@ -83,6 +83,11 @@ export function viewerPolicyNoticeScript(
     var state = { policy: cfg.policy, watchOnly: cfg.watchOnly === true };
     var refreshing = false;
     var lastRefresh = 0;
+    // Событие, заблокированное троттлингом, не теряем: взводим один хвостовой
+    // refresh на остаток окна (trailing) либо добираем его по завершении
+    // текущего запроса (pending), иначе баннер ждал бы нового focus.
+    var trailing = null;
+    var pending = false;
     var REFRESH_MIN_MS = 3000;
     var REFRESH_TIMEOUT_MS = 10000;
     var observedBanner = null;
@@ -186,10 +191,29 @@ export function viewerPolicyNoticeScript(
       }
       render();
     }
+    // Хвостовой refresh: один таймер на остаток окна троттлинга. Повторные
+    // события лишь не дают завести второй таймер.
+    function scheduleTrailing() {
+      pending = false;
+      if (trailing !== null) return;
+      var wait = REFRESH_MIN_MS - (Date.now() - lastRefresh);
+      if (wait < 0) wait = 0;
+      trailing = setTimeout(function () {
+        trailing = null;
+        refresh(false);
+      }, wait);
+    }
     function refresh(force) {
       var now = Date.now();
-      if (refreshing) return;
-      if (!force && now - lastRefresh < REFRESH_MIN_MS) return;
+      if (refreshing) {
+        // Запрос уже в полёте: добьём событие сразу после его завершения.
+        if (!force) pending = true;
+        return;
+      }
+      if (!force && now - lastRefresh < REFRESH_MIN_MS) {
+        scheduleTrailing();
+        return;
+      }
       refreshing = true;
       lastRefresh = now;
       var url =
@@ -224,6 +248,8 @@ export function viewerPolicyNoticeScript(
         .catch(function () {})
         .then(function () {
           refreshing = false;
+          // Отложенное событие: окно троттлинга уже истекло, пока шёл запрос.
+          if (pending) scheduleTrailing();
         });
     }
     function start() {
