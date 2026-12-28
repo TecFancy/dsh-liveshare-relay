@@ -18,7 +18,7 @@ import { issueCredential, type CredentialPayload } from '../auth/credential.js';
 
 /** 授权码签发结果。 */
 export interface IssuedAuthCode {
-  /** 明文授权码，只返回一次。 */
+  /** 明文授权码，仅在内存中短暂保留。 */
   readonly code: string;
   /** 过期时间（毫秒时间戳）。 */
   readonly expiresAt: number;
@@ -38,8 +38,148 @@ export function pkceChallenge(verifier: string): string {
   return toBase64Url(createHash('sha256').update(verifier, 'utf8').digest());
 }
 
+interface PollRequest {
+  state: string;
+  instance: string;
+  challenge: string;
+  origin: string;
+  ownerId: string;
+}
+
+interface PollAttempt {
+  request: PollRequest;
+  expiresAt: number;
+  issued?: IssuedAuthCode;
+  windowStart: number;
+  polls: number;
+}
+
+function matches(a: PollRequest, b: PollRequest): boolean {
+  return a.instance === b.instance && a.challenge === b.challenge &&
+    a.origin === b.origin && a.ownerId === b.ownerId;
+}
+
+/** Сколько поллингов в секунду суммарно разрешено одному owner'у. */
+const MAX_POLLS_PER_OWNER = 10;
+
+/** Бюджет поллинга одного owner'а в текущем окне. */
+interface OwnerPollBudget {
+  windowStart: number;
+  polls: number;
+}
+
+/** Глобальный потолок числа живых попыток (по всем owner'ам). */
+const MAX_ATTEMPTS = 1024;
+
+/**
+ * Потолок попыток на одного owner'а.
+ *
+ * `state` выбирает клиент, поэтому без квоты один залогиненный аккаунт занимает
+ * весь общий пул (1024 формы) и `beginPoll` начинает отказывать всем остальным.
+ * 1024 / 64 = 16 owner'ов помещаются в общий потолок целиком.
+ */
+const MAX_ATTEMPTS_PER_OWNER = 64;
+
 /** owner 授权服务。 */
 export class OwnerAuthService {
+  // Keep plaintext out of SQLite. Only an authenticated authorization page allocates a slot.
+  private readonly attempts = new Map<string, PollAttempt>();
+  /**
+   * Суммарный бюджет поллинга на owner'а.
+   *
+   * Лимит на попытку (`attempt.polls`) не мешает плодить сами попытки: `beginPoll`
+   * пускает до `MAX_ATTEMPTS_PER_OWNER` живых попыток на owner'а, и каждая поллит
+   * независимо. Без бюджета на owner'а один клиент удесятеряет нагрузку и обходит
+   * лимит, просто открыв больше форм.
+   */
+  private readonly ownerPolls = new Map<string, OwnerPollBudget>();
+
+  beginPoll(request: PollRequest, now: number): boolean {
+    const current = this.attempts.get(request.state);
+    if (current && current.expiresAt > now) return matches(current.request, request);
+    // Квота на owner'а до общей проверки: один аккаунт не выедает весь пул.
+    if (this.liveAttemptsOf(request.ownerId, now) >= MAX_ATTEMPTS_PER_OWNER) return false;
+    if (this.attempts.size >= MAX_ATTEMPTS) {
+      this.pruneAttempts(now);
+      if (this.attempts.size >= MAX_ATTEMPTS) return false;
+    }
+    this.attempts.set(request.state, { request, expiresAt: now + 5 * 60_000, windowStart: now, polls: 0 });
+    return true;
+  }
+
+  /**
+   * Сколько живых попыток у owner'а (просроченные не считаем).
+   * @param ownerId - id owner'а из аутентифицированной сессии.
+   * @param now - текущее время.
+   * @returns число попыток, ещё не истёкших на `now`.
+   */
+  private liveAttemptsOf(ownerId: string, now: number): number {
+    let count = 0;
+    for (const attempt of this.attempts.values()) {
+      if (attempt.request.ownerId === ownerId && attempt.expiresAt > now) count += 1;
+    }
+    return count;
+  }
+
+  approvePoll(request: PollRequest, now: number): boolean {
+    const attempt = this.attempts.get(request.state);
+    if (!attempt || attempt.expiresAt <= now || !matches(attempt.request, request)) return false;
+    if (!attempt.issued) {
+      attempt.issued = this.issueCode(request.ownerId, request.challenge, request.instance, now);
+      attempt.expiresAt = attempt.issued.expiresAt;
+      attempt.polls = 0;
+    }
+    return true;
+  }
+
+  poll(state: string, instance: string, now: number) {
+    const attempt = this.attempts.get(state);
+    if (!attempt || attempt.expiresAt <= now || attempt.request.instance !== instance) {
+      return { status: 'expired' } as const;
+    }
+    // DSH polls once a second. Signal excessive retries with a transient HTTP error.
+    if (now - attempt.windowStart >= 1000) {
+      attempt.windowStart = now;
+      attempt.polls = 0;
+    }
+    if (attempt.polls >= 10) return undefined;
+    if (!this.takeOwnerPoll(attempt.request.ownerId, now)) return undefined;
+    attempt.polls++;
+    return attempt.issued
+      ? { status: 'issued', code: attempt.issued.code } as const
+      : { status: 'pending' } as const;
+  }
+
+  /**
+   * Списать один поллинг из бюджета owner'а.
+   * @param ownerId - id owner'а.
+   * @param now - текущее время.
+   * @returns true, если поллинг разрешён.
+   */
+  private takeOwnerPoll(ownerId: string, now: number): boolean {
+    const budget = this.ownerPolls.get(ownerId);
+    if (budget === undefined || now - budget.windowStart >= 1000) {
+      if (this.ownerPolls.size >= 1024) this.pruneOwnerPolls(now);
+      this.ownerPolls.set(ownerId, { windowStart: now, polls: 1 });
+      return true;
+    }
+    if (budget.polls >= MAX_POLLS_PER_OWNER) return false;
+    budget.polls += 1;
+    return true;
+  }
+
+  private pruneAttempts(now: number): void {
+    for (const [state, attempt] of this.attempts) {
+      if (attempt.expiresAt <= now) this.attempts.delete(state);
+    }
+  }
+
+  private pruneOwnerPolls(now: number): void {
+    for (const [ownerId, budget] of this.ownerPolls) {
+      if (now - budget.windowStart >= 1000) this.ownerPolls.delete(ownerId);
+    }
+  }
+
   constructor(
     private readonly authCodes: AuthCodeStore,
     private readonly owners: OwnerStore,
@@ -92,6 +232,13 @@ export class OwnerAuthService {
     if (consumed.kind === 'invalid') {
       return { ok: false, error: 'invalid-code' };
     }
+    // Consumption also spends the code on a failed verifier or instance check.
+    for (const [state, attempt] of this.attempts) {
+      if (attempt.issued?.code === code) {
+        this.attempts.delete(state);
+        break;
+      }
+    }
     const record = consumed.record;
 
     // PKCE 校验：S256 only
@@ -131,6 +278,8 @@ export class OwnerAuthService {
 
   /** 清理过期授权码。 */
   prune(now: number): void {
+    this.pruneAttempts(now);
+    this.pruneOwnerPolls(now);
     this.authCodes.prune(now);
   }
 }

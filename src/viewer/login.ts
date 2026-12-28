@@ -5,12 +5,24 @@
  * 这是 session 分域的实现。
  */
 
-import type { IncomingMessage, ServerResponse } from 'node:http';
-import { readForm, sendHtml, sendRedirect, isSecureRequest, clientIp } from '../http/index.js';
-import { COOKIE_NAMES, buildSetCookie, readCookie, type SessionService } from '../auth/session.js';
-import { verifyPassword, DUMMY_PASSWORD_HASH, type UserDirectory } from '../auth/users.js';
-import type { RateLimiter } from '../auth/rate-limit.js';
-import { safeReturnTo } from '../auth/redirect.js';
+import type { IncomingMessage, ServerResponse } from "node:http";
+import {
+  readForm,
+  sendHtml,
+  sendRedirect,
+  isSecureRequest,
+  clientIp,
+} from "../http/index.js";
+import {
+  COOKIE_NAMES,
+  buildSetCookie,
+  readCookie,
+  type SessionService,
+} from "../auth/session.js";
+import type { UserDirectory } from "../auth/users.js";
+import type { AuthRegistry } from "../auth/providers/registry.js";
+import type { RateLimiter } from "../auth/rate-limit.js";
+import { safeReturnTo } from "../auth/redirect.js";
 
 // 兼容既有调用方（main.ts、测试）：实现移到了 auth/redirect.ts，owner 登录也用同一份。
 export { safeReturnTo };
@@ -18,6 +30,7 @@ export { safeReturnTo };
 /** viewer 登录的依赖。 */
 export interface ViewerLoginDeps {
   readonly users: UserDirectory;
+  readonly auth: AuthRegistry;
   readonly sessions: SessionService;
   readonly limiter: RateLimiter;
   readonly trustProxy: boolean;
@@ -26,8 +39,14 @@ export interface ViewerLoginDeps {
 }
 
 /** 渲染 viewer 登录页。 */
-function renderViewerLogin(options: { error?: string; returnTo: string }): string {
-  const error = options.error === undefined ? '' : `<p class="error">${escapeHtml(options.error)}</p>`;
+function renderViewerLogin(options: {
+  error?: string;
+  returnTo: string;
+}): string {
+  const error =
+    options.error === undefined
+      ? ""
+      : `<p class="error">${escapeHtml(options.error)}</p>`;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Sign in to view this session</title>
@@ -57,11 +76,11 @@ ${error}
 
 function escapeHtml(value: string): string {
   return value
-    .replace(/&/gu, '&amp;')
-    .replace(/</gu, '&lt;')
-    .replace(/>/gu, '&gt;')
-    .replace(/"/gu, '&quot;')
-    .replace(/'/gu, '&#39;');
+    .replace(/&/gu, "&amp;")
+    .replace(/</gu, "&lt;")
+    .replace(/>/gu, "&gt;")
+    .replace(/"/gu, "&quot;")
+    .replace(/'/gu, "&#39;");
 }
 
 /**
@@ -70,10 +89,13 @@ function escapeHtml(value: string): string {
  * @param deps - 依赖。
  * @returns userId，或 undefined。
  */
-export function currentViewerId(req: IncomingMessage, deps: ViewerLoginDeps): string | undefined {
+export function currentViewerId(
+  req: IncomingMessage,
+  deps: ViewerLoginDeps,
+): string | undefined {
   const token = readCookie(req.headers.cookie, COOKIE_NAMES.viewer);
-  if (token === '') return undefined;
-  const record = deps.sessions.verify(token, 'viewer', deps.now());
+  if (token === "") return undefined;
+  const record = deps.sessions.verify(token, "viewer", deps.now());
   return record?.userId;
 }
 
@@ -86,7 +108,7 @@ export function handleViewerLoginPage(
   url: URL,
   deps: ViewerLoginDeps,
 ): void {
-  const returnTo = safeReturnTo(url.searchParams.get('returnTo') ?? '/');
+  const returnTo = safeReturnTo(url.searchParams.get("returnTo") ?? "/");
   if (currentViewerId(req, deps) !== undefined) {
     sendRedirect(res, 302, returnTo);
     return;
@@ -108,8 +130,15 @@ export async function handleViewerLoginSubmit(
 
   if (deps.limiter.isBlocked(ip, now)) {
     const retryAfter = Math.ceil(deps.limiter.retryAfterMs(ip, now) / 1000);
-    res.setHeader('retry-after', String(retryAfter));
-    sendHtml(res, 429, renderViewerLogin({ error: 'Too many attempts. Try again later.', returnTo: '/' }));
+    res.setHeader("retry-after", String(retryAfter));
+    sendHtml(
+      res,
+      429,
+      renderViewerLogin({
+        error: "Too many attempts. Try again later.",
+        returnTo: "/",
+      }),
+    );
     return;
   }
 
@@ -117,39 +146,56 @@ export async function handleViewerLoginSubmit(
   try {
     form = await readForm(req, maxBodyBytes);
   } catch {
-    sendHtml(res, 400, renderViewerLogin({ error: 'The form could not be read.', returnTo: '/' }));
+    sendHtml(
+      res,
+      400,
+      renderViewerLogin({
+        error: "The form could not be read.",
+        returnTo: "/",
+      }),
+    );
     return;
   }
 
-  const userId = form['user'] ?? '';
-  const password = form['password'] ?? '';
-  const returnTo = safeReturnTo(form['returnTo'] ?? '/');
+  const userId = form["user"] ?? "";
+  const password = form["password"] ?? "";
+  const returnTo = safeReturnTo(form["returnTo"] ?? "/");
 
-  const user = deps.users.find(userId);
-  // 未知用户也跑一次 scrypt，避免用响应时间枚举用户名。
-  let ok = false;
-  if (user === undefined) {
-    await verifyPassword(password, DUMMY_PASSWORD_HASH);
-  } else {
-    ok = await verifyPassword(password, user.passwordHash);
-  }
-  if (!ok || user === undefined) {
+  // 认证走 провайдер: он сам выравнивает время ответа для неизвестного пользователя.
+  const result = await deps.auth.authenticate("local-password", {
+    userId,
+    secret: password,
+    ip,
+    now,
+  });
+  if (!result.ok) {
     deps.limiter.recordFailure(ip, now);
-    sendHtml(res, 401, renderViewerLogin({ error: 'Invalid user or password.', returnTo }));
+    sendHtml(
+      res,
+      401,
+      renderViewerLogin({ error: "Invalid user or password.", returnTo }),
+    );
     return;
   }
-  // viewer 角色：owner 也可以当 viewer 用（owner 通常也要能看自己的分享）
-  if (!user.roles.includes('viewer') && !user.roles.includes('owner')) {
+  // owner 也可以当 viewer 用 (owner 通常也要能看自己的分享); banned 拒绝.
+  if (!deps.users.capabilitiesOf(result.userId).canView) {
     deps.limiter.recordFailure(ip, now);
-    sendHtml(res, 403, renderViewerLogin({ error: 'This account cannot view sessions.', returnTo }));
+    sendHtml(
+      res,
+      403,
+      renderViewerLogin({
+        error: "This account cannot view sessions.",
+        returnTo,
+      }),
+    );
     return;
   }
 
   deps.limiter.recordSuccess(ip);
-  const issued = deps.sessions.issue(user.userId, 'viewer', now);
+  const issued = deps.sessions.issue(result.userId, "viewer", now);
   const secure = isSecureRequest(req, deps.trustProxy, deps.publicUrl);
   res.setHeader(
-    'set-cookie',
+    "set-cookie",
     buildSetCookie(COOKIE_NAMES.viewer, issued.token, {
       maxAgeSeconds: Math.floor((issued.expiresAt - now) / 1000),
       secure,

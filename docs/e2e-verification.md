@@ -76,3 +76,21 @@ The credential format is exactly what the DSH owner half expects.
 Behaviour of tool execution inside the shared turn (view/write tiers, fork), owner restart
 re-registration, and multi-viewer concurrency are covered by the owner half and by the automated
 tests in `test/`; they are not asserted by this manual report.
+
+## 8. Session access policy — stand check (pending)
+
+Not yet re-run against the deployed relay; the automated tests in `test/http-ws.test.ts` cover the
+same wire behaviour. Run these with the `web` profile and the `dsh-liveshare-policy` plugin
+installed:
+
+| Scenario | Expected |
+|---|---|
+| Share policy `watch-only`, viewer page loaded | notice banner `#liveshare-policy-notice` shows «Действует политика доступа к сеансу «Только просмотр»…» (language from `<html lang>`), no overlap with `#liveshare-viewer-status` |
+| Same page, DSH appearance = Dark | banner is readable: light text on a dark surface (`rgb(44, 44, 46)` / `rgb(249, 250, 251)`, border `rgba(255, 255, 255, 0.12)`); switching Light ↔ Dark while the banner is visible recolors it without a reload |
+| Same page, composer left active | session list and output keep updating; streams stay alive |
+| Submitting a prompt in `watch-only` | toast shows «Действует политика доступа к сеансу «Только просмотр»: сообщение не отправлено. (liveshare/watch-only-denied)»; the draft is kept; the host never receives the frame |
+| Policy flipped back to `interactive`, then focus/visibilitychange on the viewer tab | banner disappears, sending works again, no reload |
+| User with the `watch-only` role on an `interactive` share | banner and refusal use the account wording («Для вашей учётной записи…», «Ваша учётная запись…») |
+| `GET /` share directory | `watch-only` shares carry the `Только просмотр` badge with the tooltip |
+| Viewer page with the `dsh-liveshare-policy` plugin installed | no «Управление доступом LiveShare» sidebar item and no owner-route error on the viewer page |
+| `watch-only` is set, then DSH restarts (or the tunnel reconnects) | the stored policy is still `watch-only` (`GET /__liveshare/share/policy` → `watch-only`), the viewer page still shows `#liveshare-policy-notice`, the plugin panel shows «Только просмотр», and no new `share.policy.changed` audit event appears |
