@@ -3,11 +3,19 @@
  *
  * Сервис не знает про HTTP и токен — это чистые операции над `UserStore`.
  * Защита «последнего owner/admin» живёт здесь, чтобы её нельзя было обойти
- * ни через API, ни через CLI.
+ * ни через API, ни через CLI. Считаются не роли, а capabilities активных
+ * аккаунтов: отключённый или забаненный носитель прав не даёт, поэтому
+ * «последний» — это последний рабочий аккаунт, которым можно управлять.
  */
 
 import { hashPassword } from "../auth/users.js";
-import { isUserRole, type UserRole } from "../auth/roles.js";
+import {
+  capabilitiesOf,
+  isUserRole,
+  NO_CAPABILITIES,
+  type RoleCapabilities,
+  type UserRole,
+} from "../auth/roles.js";
 import type {
   AuditStore,
   ShareStore,
@@ -125,19 +133,18 @@ export class AdminService {
   ): AdminOutcome<StoredUser> {
     const user = this.deps.users.get(userId);
     if (user === undefined) return err("user-not-found");
-    // Отключение последнего owner заблокировало бы авторизацию хостов.
-    if (
-      patch.disabled === true &&
-      user.roles.includes("owner") &&
-      this.deps.users.countWithRole("owner") <= 1
-    ) {
-      return err("last-owner");
+    // Отключение последнего активного owner заблокировало бы авторизацию хостов.
+    if (patch.disabled === true) {
+      const guard = this.capabilityGuard(userId, user.roles, true);
+      if (guard !== undefined) return err(guard);
     }
     const applied: { displayName?: string; disabled?: boolean } = {};
     if (patch.displayName !== undefined)
       applied.displayName = patch.displayName;
     if (patch.disabled !== undefined) applied.disabled = patch.disabled;
-    this.deps.users.updateProfile(userId, applied, this.deps.now());
+    if (!this.deps.users.updateProfile(userId, applied, this.deps.now())) {
+      return err("user-not-found");
+    }
     const updated = this.deps.users.get(userId);
     return updated === undefined ? err("user-not-found") : ok(updated);
   }
@@ -146,7 +153,7 @@ export class AdminService {
   deleteUser(userId: string): AdminOutcome<{ readonly userId: string }> {
     const user = this.deps.users.get(userId);
     if (user === undefined) return err("user-not-found");
-    const guard = this.guardRoleRemoval(user, []);
+    const guard = this.capabilityGuard(userId, [], false);
     if (guard !== undefined) return err(guard);
     this.deps.users.delete(userId);
     return ok({ userId });
@@ -160,11 +167,17 @@ export class AdminService {
     const user = this.deps.users.get(userId);
     if (user === undefined) return err("user-not-found");
     if (password.length < MIN_PASSWORD_LENGTH) return err("invalid-password");
-    this.deps.users.setPasswordHash(
-      userId,
-      await hashPassword(password),
-      this.deps.now(),
-    );
+    // Хеш пишется по существующей строке: если пользователя успели удалить,
+    // UPDATE меняет 0 строк — возвращаем честный user-not-found, а не ok.
+    if (
+      !this.deps.users.setPasswordHash(
+        userId,
+        await hashPassword(password),
+        this.deps.now(),
+      )
+    ) {
+      return err("user-not-found");
+    }
     return ok({ userId });
   }
 
@@ -177,9 +190,11 @@ export class AdminService {
     if (user === undefined) return err("user-not-found");
     const roles = normalizeRoles(rolesInput);
     if (roles === undefined) return err("invalid-role");
-    const guard = this.guardRoleRemoval(user, roles);
+    const guard = this.capabilityGuard(userId, roles, false);
     if (guard !== undefined) return err(guard);
-    this.deps.users.setRoles(userId, roles, this.deps.now());
+    if (!this.deps.users.setRoles(userId, roles, this.deps.now())) {
+      return err("user-not-found");
+    }
     const updated = this.deps.users.get(userId);
     return updated === undefined ? err("user-not-found") : ok(updated);
   }
@@ -237,21 +252,42 @@ export class AdminService {
   }
 
   /**
-   * Проверить, не снимаем ли мы последнюю критичную роль.
-   * @param user - текущее состояние пользователя.
+   * Проверить, не снимаем ли мы последнюю критичную возможность аккаунта.
+   *
+   * Сравниваются capability до и после операции (`canAuthorizeHost` — «может
+   * публиковать шары», `canAdmin` — «администратор»), а носители считаются среди
+   * **активных** аккаунтов. Так отключение, бан, удаление и снятие роли ловятся
+   * одним правилом: забаненный или disabled аккаунт прав не даёт, поэтому
+   * операция, оставляющая релей без единственного рабочего администратора или
+   * без единственного, кто может авторизовать хост, отклоняется.
+   * @param userId - id изменяемого пользователя.
    * @param nextRoles - будущий набор ролей.
+   * @param nextDisabled - будет ли аккаунт отключён после операции.
    * @returns код ошибки или undefined, если операция допустима.
    */
-  private guardRoleRemoval(
-    user: StoredUser,
+  private capabilityGuard(
+    userId: string,
     nextRoles: readonly UserRole[],
+    nextDisabled: boolean,
   ): AdminErrorCode | undefined {
-    const loses = (role: UserRole): boolean =>
-      user.roles.includes(role) && !nextRoles.includes(role);
-    if (loses("owner") && this.deps.users.countWithRole("owner") <= 1)
+    const before: RoleCapabilities = this.deps.users.capabilitiesOf(userId);
+    const after: RoleCapabilities = nextDisabled
+      ? { ...NO_CAPABILITIES, banned: true }
+      : capabilitiesOf(nextRoles);
+    const lost = (capability: "canAuthorizeHost" | "canAdmin"): boolean =>
+      before[capability] && !after[capability];
+    if (
+      lost("canAuthorizeHost") &&
+      this.deps.users.countActiveWithCapability("canAuthorizeHost") <= 1
+    ) {
       return "last-owner";
-    if (loses("admin") && this.deps.users.countWithRole("admin") <= 1)
+    }
+    if (
+      lost("canAdmin") &&
+      this.deps.users.countActiveWithCapability("canAdmin") <= 1
+    ) {
       return "last-admin";
+    }
     return undefined;
   }
 }

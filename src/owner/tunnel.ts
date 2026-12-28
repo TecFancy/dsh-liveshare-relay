@@ -18,6 +18,7 @@ import {
 } from "@deepseek-ai/dsh-experimental-liveshare-protocol";
 import type { RegistrationRequest } from "./registration.js";
 import { safeEqual } from "../shared/crypto.js";
+import { noopLogger, type Logger } from "../log/index.js";
 
 /** 一个在途请求。 */
 interface PendingRequest {
@@ -50,6 +51,11 @@ export class TunnelManager {
   private readonly connections = new Map<string, OwnerConnection>();
   /** shareId → 当前代次。 */
   private readonly epochs = new Map<string, number>();
+
+  /**
+   * @param logger - логгер релея; по умолчанию no-op (тесты и встраивание).
+   */
+  constructor(private readonly logger: Logger = noopLogger) {}
 
   /**
    * 注册一个 owner 连接。
@@ -99,7 +105,9 @@ export class TunnelManager {
       this.handleClose(connection);
     });
     socket.on("error", (error: Error) => {
-      console.warn(`Error: ${error}`);
+      this.logger.warn("owner.socket.error", error.message, {
+        shareId: connection.registration.shareId,
+      });
       this.handleClose(connection);
     });
 

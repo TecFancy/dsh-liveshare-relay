@@ -59,38 +59,32 @@ Full configuration and deployment notes: https://github.com/TecFancy/dsh-livesha
 
 const argv = process.argv.slice(2);
 
+// Один if/else-конвейер вместо последовательных process.exit(): `exit()` обрывает
+// процесс до слива stdout, и `dsh-liveshare-relay --version | head` терял вывод.
 if (argv.includes("--help") || argv.includes("-h")) {
   process.stdout.write(USAGE);
-  process.exit(0);
-}
-
-if (argv.includes("--version") || argv.includes("-v")) {
+} else if (argv.includes("--version") || argv.includes("-v")) {
   const pkg = JSON.parse(
     readFileSync(new URL("../package.json", import.meta.url), "utf8"),
   );
   process.stdout.write(`${String(pkg.version)}\n`);
-  process.exit(0);
-}
-
-if (argv[0] === "hash-password") {
+} else if (argv[0] === "hash-password") {
   const password = argv[1];
   if (password === undefined || password === "") {
     process.stderr.write(
       "usage: dsh-liveshare-relay hash-password <password>\n",
     );
-    process.exit(2);
+    process.exitCode = 2;
+  } else {
+    const { hashPassword } = await import("../lib/auth/users.js");
+    process.stdout.write(`${await hashPassword(password)}\n`);
   }
-  const { hashPassword } = await import("../lib/auth/users.js");
-  process.stdout.write(`${await hashPassword(password)}\n`);
-  process.exit(0);
-}
-
-// Любая позиционная команда (`user`, `share`, …) уходит в локальный CLI.
-// Неизвестная команда получает usage и код 2 от runCli, а не стартует сервер.
-if (argv.length > 0 && !argv[0].startsWith("-")) {
+} else if (argv.length > 0 && !argv[0].startsWith("-")) {
+  // Любая позиционная команда (`user`, `share`, …) уходит в локальный CLI.
+  // Неизвестная команда получает usage и код 2 от runCli, а не стартует сервер.
   const { runCli } = await import("../lib/cli/index.js");
-  process.exit(await runCli(argv));
+  process.exitCode = await runCli(argv);
+} else {
+  const { main } = await import("../lib/main.js");
+  await main();
 }
-
-const { main } = await import("../lib/main.js");
-await main();

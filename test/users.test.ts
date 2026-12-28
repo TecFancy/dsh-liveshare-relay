@@ -28,6 +28,47 @@ function withUsersFile(content: string, fn: (path: string) => void): void {
 }
 
 describe("loadUsers", () => {
+  it("понимает disabled и скаляры в JSON-кавычках", () => {
+    withUsersFile(
+      `users:
+  "иван петров":
+    subjectId: "sub 1"
+    displayName: "Иван Петров"
+    password: "scrypt$c2FsdA$aGFzaA"
+    disabled: true
+    roles:
+      - viewer
+`,
+      (path) => {
+        const users = loadUsers(path);
+        expect(users).toHaveLength(1);
+        expect(users[0]).toEqual({
+          userId: "иван петров",
+          subjectId: "sub 1",
+          displayName: "Иван Петров",
+          passwordHash: "scrypt$c2FsdA$aGFzaA",
+          roles: ["viewer"],
+          disabled: true,
+        });
+      },
+    );
+  });
+
+  it("отклоняет не-булево disabled", () => {
+    withUsersFile(
+      `users:
+  alice:
+    password: scrypt$c2FsdA$aGFzaA
+    disabled: yes
+    roles:
+      - viewer
+`,
+      (path) => {
+        expect(() => loadUsers(path)).toThrow(/disabled must be true or false/);
+      },
+    );
+  });
+
   it("解析一个 owner 和一个 viewer", () => {
     withUsersFile(
       `users:
@@ -259,6 +300,47 @@ describe("exportUsersYaml", () => {
       expect(parsed).toHaveLength(1);
       expect(parsed[0]?.userId).toBe("alice");
       expect(parsed[0]?.roles).toEqual(["owner", "viewer"]);
+    });
+  });
+
+  it("round-trip: не-простые скаляры квотируются, disabled сохраняется", () => {
+    const text = exportUsersYaml([
+      {
+        userId: "alice",
+        subjectId: "sub:1",
+        displayName: "Alice Smith #1",
+        passwordHash: "scrypt$c2FsdA$aGFzaA",
+        roles: ["owner", "viewer"],
+        disabled: true,
+      },
+    ]);
+    expect(text).toContain('displayName: "Alice Smith #1"');
+    expect(text).toContain("disabled: true");
+    withUsersFile(text, (path) => {
+      expect(loadUsers(path)[0]).toEqual({
+        userId: "alice",
+        subjectId: "sub:1",
+        displayName: "Alice Smith #1",
+        passwordHash: "scrypt$c2FsdA$aGFzaA",
+        roles: ["owner", "viewer"],
+        disabled: true,
+      });
+    });
+  });
+
+  it("disabled: false не пишется, активный пользователь остаётся активным", () => {
+    const text = exportUsersYaml([
+      {
+        userId: "bob",
+        subjectId: "bob",
+        displayName: "Bob",
+        passwordHash: "scrypt$c2FsdA$aGFzaA",
+        roles: ["viewer"],
+      },
+    ]);
+    expect(text).not.toContain("disabled");
+    withUsersFile(text, (path) => {
+      expect(loadUsers(path)[0]).not.toHaveProperty("disabled");
     });
   });
 });

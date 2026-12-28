@@ -114,4 +114,22 @@ describe.skipIf(!existsSync(compiledCli))("bin/relay.js CLI dispatch", () => {
     expect(String(res.stderr)).toContain("relay share show-policy");
     expect(String(res.stderr)).not.toContain("configuration error");
   });
+
+  it("--version печатает версию и выходит с кодом 0", () => {
+    const res = runBin(["--version"], dbPath);
+    expect(res.status).toBe(0);
+    expect(String(res.stdout).trim()).toMatch(/^\d+\.\d+\.\d+/u);
+  });
+
+  it("hash-password печатает scrypt-хеш и выходит с кодом 0", () => {
+    const res = runBin(["hash-password", "secret-password"], dbPath);
+    expect(res.status).toBe(0);
+    expect(String(res.stdout).trim()).toMatch(/^scrypt\$[^$]+\$[^$]+$/u);
+  });
+
+  it("hash-password без пароля — usage и код 2", () => {
+    const res = runBin(["hash-password"], dbPath);
+    expect(res.status).toBe(2);
+    expect(String(res.stderr)).toContain("hash-password <password>");
+  });
 });

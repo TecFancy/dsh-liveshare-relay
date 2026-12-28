@@ -53,6 +53,54 @@ export interface UserRecord {
   readonly roles: readonly UserRole[];
   /** scrypt 哈希，格式 `scrypt$<salt-base64url>$<hash-base64url>`。 */
   readonly passwordHash: string;
+  /** Отключённый аккаунт не имеет прав; `undefined`/`false` — активен. */
+  readonly disabled?: boolean;
+}
+
+/** Простая строка, которую можно писать в YAML без кавычек. */
+const PLAIN_YAML_SCALAR = /^[A-Za-z0-9._@/+$-]+$/u;
+
+/**
+ * Записать скаляр в YAML: простое значение — как есть, остальное — JSON-строкой.
+ *
+ * Иначе `displayName: Иван Петров` или пароль с `#` ломают разбор (наш парсер
+ * читает значение до конца строки без кавычек и без снятия комментариев), и
+ * экспорт перестаёт round-trip'иться. JSON-строка — валидный YAML-скаляр и
+ * разворачивается тем же `unquoteYamlScalar`.
+ * @param value - значение.
+ * @returns YAML-скаляр.
+ */
+function quoteYamlScalar(value: string): string {
+  return PLAIN_YAML_SCALAR.test(value) ? value : JSON.stringify(value);
+}
+
+/**
+ * Прочитать скаляр: JSON-строка разворачивается, простое значение — как есть.
+ * @param value - сырое значение из строки `key: value`.
+ * @returns значение.
+ */
+function unquoteYamlScalar(value: string): string {
+  if (!value.startsWith("\"")) return value;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (typeof parsed === "string") return parsed;
+  } catch {
+    // Не JSON (например, значение просто начинается с кавычки) — как есть.
+  }
+  return value;
+}
+
+/**
+ * Разобрать YAML-булево.
+ * @param value - сырое значение.
+ * @param key - имя поля (для сообщения об ошибке).
+ * @returns булево значение.
+ * @throws {UsersFileError} значение не `true`/`false`.
+ */
+function parseYamlBool(value: string, key: string): boolean {
+  if (value === "true") return true;
+  if (value === "false") return false;
+  throw new UsersFileError(`${key} must be true or false, got: ${value}`);
 }
 
 /** 用户目录加载失败。 */
@@ -79,6 +127,7 @@ function parseUsersYaml(text: string): UserRecord[] {
     displayName?: string;
     passwordHash?: string;
     roles?: string[];
+    disabled?: boolean;
   }
   let current: Draft = {};
   let inUsers = false;
@@ -95,13 +144,16 @@ function parseUsersYaml(text: string): UserRecord[] {
         `user ${current.userId} has no valid role (${USER_ROLES_HINT})`,
       );
     }
-    users.push({
+    const record: UserRecord = {
       userId: current.userId,
       subjectId: current.subjectId ?? current.userId,
       displayName: current.displayName ?? current.userId,
       roles,
       passwordHash: current.passwordHash,
-    });
+    };
+    users.push(
+      current.disabled === true ? { ...record, disabled: true } : record,
+    );
     current = {};
   };
 
@@ -124,7 +176,7 @@ function parseUsersYaml(text: string): UserRecord[] {
     // 用户 id 行：两个空格缩进 + `id:`
     if (indent === 2 && trimmed.endsWith(":")) {
       flush();
-      current = { userId: trimmed.slice(0, -1) };
+      current = { userId: unquoteYamlScalar(trimmed.slice(0, -1)) };
       continue;
     }
     // 用户属性：四个空格缩进
@@ -139,9 +191,13 @@ function parseUsersYaml(text: string): UserRecord[] {
         continue;
       }
       inRoles = false;
-      if (key === "subjectId") current.subjectId = value;
-      else if (key === "displayName") current.displayName = value;
-      else if (key === "password") current.passwordHash = value;
+      if (key === "subjectId") current.subjectId = unquoteYamlScalar(value);
+      else if (key === "displayName")
+        current.displayName = unquoteYamlScalar(value);
+      else if (key === "password")
+        current.passwordHash = unquoteYamlScalar(value);
+      else if (key === "disabled")
+        current.disabled = parseYamlBool(value, "disabled");
       else throw new UsersFileError(`unknown user field: ${key}`);
       continue;
     }
@@ -187,11 +243,12 @@ export function loadUsers(path: string): UserRecord[] {
 /**
  * Сериализовать пользователей обратно в users.yaml.
  *
- * Минимальный сериализатор без YAML-библиотеки: значения должны быть простыми
- * строками без переводов строк. Для экспорта из CLI этого достаточно.
+ * Минимальный сериализатор без YAML-библиотеки; значения-скаляры квотируются
+ * JSON-строкой, если не являются простыми (см. `quoteYamlScalar`), поэтому
+ * экспорт → импорт возвращает те же значения.
  * @param users - записи пользователей.
  * @returns текст users.yaml.
- * @throws {UsersFileError} значение содержит перевод строки.
+ * @throws {UsersFileError} id пользователя содержит перевод строки.
  */
 export function exportUsersYaml(users: readonly UserRecord[]): string {
   const lines: string[] = ["users:"];
@@ -201,10 +258,11 @@ export function exportUsersYaml(users: readonly UserRecord[]): string {
         `user id contains a newline: ${JSON.stringify(user.userId)}`,
       );
     }
-    lines.push(`  ${user.userId}:`);
-    lines.push(`    subjectId: ${user.subjectId}`);
-    lines.push(`    displayName: ${user.displayName}`);
-    lines.push(`    password: ${user.passwordHash}`);
+    lines.push(`  ${quoteYamlScalar(user.userId)}:`);
+    lines.push(`    subjectId: ${quoteYamlScalar(user.subjectId)}`);
+    lines.push(`    displayName: ${quoteYamlScalar(user.displayName)}`);
+    lines.push(`    password: ${quoteYamlScalar(user.passwordHash)}`);
+    if (user.disabled === true) lines.push("    disabled: true");
     lines.push("    roles:");
     for (const role of user.roles) lines.push(`      - ${role}`);
   }

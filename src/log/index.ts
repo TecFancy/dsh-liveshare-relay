@@ -117,13 +117,25 @@ function resolveSink(destination: string): (line: string) => void {
     };
   }
   const stream = createWriteStream(destination, { flags: "a" });
+  let broken = false;
+  // Без обработчика 'error' недоступный файл (ENOENT/ENOSPC/EACCES) роняет
+  // процесс необработанным событием потока. Один раз сообщаем в stderr и
+  // дальше молча теряем строки — логи не должны быть причиной падения релея.
+  stream.on("error", (error: Error) => {
+    if (broken) return;
+    broken = true;
+    process.stderr.write(
+      `relay log: cannot write ${destination}: ${error.message}\n`,
+    );
+  });
   return (line) => {
+    if (broken) return;
     stream.write(line);
   };
 }
 
 /** Логгер, который ничего не делает. */
-const noopLogger: Logger = {
+export const noopLogger: Logger = {
   error: () => undefined,
   warn: () => undefined,
   info: () => undefined,

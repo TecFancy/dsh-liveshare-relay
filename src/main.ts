@@ -7,7 +7,12 @@ import { readFileSync, realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { WebSocketServer, type WebSocket } from "ws";
 import { loadConfig, ConfigError, type RelayConfig } from "./config/index.js";
-import { openStores, hashToken, type Stores } from "./store/index.js";
+import {
+  openStores,
+  hashToken,
+  type ShareRegistrationResult,
+  type Stores,
+} from "./store/index.js";
 import { UserDirectory, UsersFileError } from "./auth/users.js";
 import { bootstrapUsersFromYaml } from "./auth/import.js";
 import { buildAuthRegistry } from "./auth/providers/index.js";
@@ -164,7 +169,7 @@ export function createRelay(config: RelayConfig): Relay {
     config.deniedFrameMaxAttempts,
     config.deniedFrameWindowMs,
   );
-  const tunnel = new TunnelManager();
+  const tunnel = new TunnelManager(logger);
   const streams = new StreamTracker(
     config.streamIdleTtlMs,
     config.maxStreamsPerViewer,
@@ -315,54 +320,68 @@ export function createRelay(config: RelayConfig): Relay {
       tunnel.register(ws, registration, gatewayToken);
       // 注册时补全分享记录（claim 可能只创建了占位）。
       // 已停止的分享不能被重连复活：stop 是终态，owner 重新分享会拿到新的 shareId。
-      // 同理 createdAt 保持首次创建时间，避免每次重连都重置。
-      // 重新读一次而不是复用上面的归属校验结果：101 握手期间 stop 可能已经落库。
-      const currentShare = stores.shares.get(registration.shareId);
+      // Поля `stopped` и `created_at` принадлежат релею: `saveRegistration` их не
+      // принимает и при обновлении не трогает, поэтому stop не отменяется
+      // реконнектом, а createdAt остаётся временем первого создания шара.
       const owner = stores.owners.get(authResult.ownerId);
+      let saved: ShareRegistrationResult | undefined;
       if (owner !== undefined) {
         // Политика — не факт сессии, а решение владельца на релее: DSH её в
         // регистрации не передаёт (registration-url.ts), поэтому отсутствие
         // параметра означает «не менять». Иначе перезапуск DSH или реконнект
         // туннеля молча возвращал бы watch-only в interactive (fail-open).
-        const policy =
-          registration.policy ?? currentShare?.policy ?? "interactive";
-        stores.shares.create({
+        // Чтение и запись — одной транзакцией: `share set-policy` из CLI и
+        // админ-API работают в другом процессе и успевают изменить строку между
+        // `get` и `update`, теряя свою правку при реконнекте.
+        try {
+          saved = stores.shares.saveRegistration(
+            {
+              shareId: registration.shareId,
+              ownerId: authResult.ownerId,
+              sessionId: registration.sessionId,
+              sessionTitle: registration.sessionTitle,
+              accessMode: registration.accessMode,
+              sessionMode: registration.sessionMode,
+              allowsFork: registration.allowsFork,
+              allowedSubjectIds: registration.allowedSubjectIds,
+              expiresAt:
+                registration.expiresAt === undefined
+                  ? undefined
+                  : Date.parse(registration.expiresAt),
+              ownerDisplayName: registration.ownerDisplayName,
+              dshVersion: registration.dshVersion,
+            },
+            registration.policy,
+            now(),
+          );
+        } catch (error) {
+          // Гонка за чужой shareId между 403-проверкой и апгрейдом (или ошибка
+          // БД): ронять процесс из колбэка апгрейда нельзя — закрываем сокет.
+          logger.error(
+            "owner.register.failed",
+            error instanceof Error ? error.message : String(error),
+            { shareId: registration.shareId },
+          );
+          ws.close();
+          return;
+        }
+      }
+      // Явное изменение политики регистрацией — в аудит: без этого смена
+      // политики по ходу реконнекта остаётся невидимой (как был сброс).
+      if (
+        saved !== undefined &&
+        saved.previousPolicy !== undefined &&
+        saved.previousPolicy !== saved.policy
+      ) {
+        stores.audit.record({
+          at: now(),
+          event: "share.policy.changed",
           shareId: registration.shareId,
           ownerId: authResult.ownerId,
-          sessionId: registration.sessionId,
-          sessionTitle: registration.sessionTitle,
-          accessMode: registration.accessMode,
-          sessionMode: registration.sessionMode,
-          policy,
-          allowsFork: registration.allowsFork,
-          allowedSubjectIds: registration.allowedSubjectIds,
-          expiresAt:
-            registration.expiresAt === undefined
-              ? undefined
-              : Date.parse(registration.expiresAt),
-          stopped: currentShare?.stopped ?? false,
-          createdAt: currentShare?.createdAt ?? now(),
-          accessVersion: 1,
-          ownerDisplayName: registration.ownerDisplayName,
-          dshVersion: registration.dshVersion,
+          actorKey: authResult.ownerId,
+          outcome: "ok",
+          detail: `policy=${saved.policy} via=register`,
         });
-        // Явное изменение политики регистрацией — в аудит: без этого смена
-        // политики по ходу реконнекта остаётся невидимой (как был сброс).
-        if (
-          registration.policy !== undefined &&
-          currentShare !== undefined &&
-          currentShare.policy !== registration.policy
-        ) {
-          stores.audit.record({
-            at: now(),
-            event: "share.policy.changed",
-            shareId: registration.shareId,
-            ownerId: authResult.ownerId,
-            actorKey: authResult.ownerId,
-            outcome: "ok",
-            detail: `policy=${registration.policy} via=register`,
-          });
-        }
       }
       // owner 重连意味着它可能刚升级过：index 文档和 bundle 哈希都会变，
       // 继续用旧缓存会让页面引用已经不存在的老资源。
@@ -594,18 +613,25 @@ export function createRelay(config: RelayConfig): Relay {
       }
       // Политика применяется на релее: шар в watch-only ИЛИ пользователь без
       // canInteract (роль watch-only/banned) → интерактивные каналы дропаются.
-      // Читаем на каждый запрос, поэтому смена политики на лету не рвёт соединение.
-      const watchOnly = effectiveWatchOnly(
-        access.share.policy,
-        users.capabilitiesOf(principal.userId).canInteract,
-      );
+      // Снимок пересчитывается внутри обработчика, уже после чтения тела: пока
+      // тело читалось (await), политику могли переключить из CLI/админ-API, и
+      // решение по старому снимку пропустило бы (или отклонило) кадр неверно.
       await handleViewerRpc(req, res, shareId, actor, {
         tunnel,
         maxBodyBytes: config.maxRequestBodyBytes,
         streams,
         now,
-        watchOnly,
-        policy: access.share.policy,
+        policyNow: () => {
+          const fresh = checkAccess(stores.shares.get(shareId), actor, now());
+          if (!fresh.ok) return undefined;
+          return {
+            policy: fresh.share.policy,
+            watchOnly: effectiveWatchOnly(
+              fresh.share.policy,
+              users.capabilitiesOf(principal.userId).canInteract,
+            ),
+          };
+        },
         audit: stores.audit,
         denyLimiter,
       });
@@ -709,6 +735,11 @@ export function createRelay(config: RelayConfig): Relay {
     if (record === undefined) return undefined;
     const user = users.find(record.userId);
     if (user === undefined) return undefined;
+    // Аккаунт могли отключить, забанить или удалить уже после логина, а сессия
+    // живёт в БД до TTL: право смотреть проверяем на каждом запросе. disable и
+    // delete к тому же гасят сессии (UserStore.updateProfile / delete), но роль
+    // `banned` сессии не трогает — её ловит именно эта проверка.
+    if (!users.capabilitiesOf(user.userId).canView) return undefined;
     return {
       actor: {
         providerId: "relay",
@@ -786,8 +817,10 @@ export async function main(): Promise<void> {
     config = loadConfig();
   } catch (error) {
     if (error instanceof ConfigError) {
+      // `process.exit()` оборвал бы процесс до слива stderr в pipe.
       process.stderr.write(`relay: configuration error: ${error.message}\n`);
-      process.exit(1);
+      process.exitCode = 1;
+      return;
     }
     throw error;
   }
@@ -798,7 +831,8 @@ export async function main(): Promise<void> {
   } catch (error) {
     if (error instanceof UsersFileError) {
       process.stderr.write(`relay: users file error: ${error.message}\n`);
-      process.exit(1);
+      process.exitCode = 1;
+      return;
     }
     throw error;
   }
@@ -849,7 +883,8 @@ export async function main(): Promise<void> {
     relay.logger.info("relay.shutdown", `received ${signal}`);
     clearInterval(pruneTimer);
     void relay.close().then(() => {
-      process.exit(0);
+      // Код, а не exit(): всё, что успело попасть в stdout/stderr, должно слиться.
+      process.exitCode = 0;
     });
   };
   process.on("SIGTERM", () => {

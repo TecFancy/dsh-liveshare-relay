@@ -3,6 +3,8 @@
  */
 
 import { describe, expect, it, vi, afterEach } from "vitest";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createLogger, redact, type LogConfig } from "../src/log/index.js";
 
 const BASE: LogConfig = {
@@ -101,5 +103,33 @@ describe("createLogger", () => {
       logger.info("share.event");
     });
     expect(output).toContain("share-1");
+  });
+
+  it("недоступный файл лога не роняет процесс: одно сообщение и дальше тишина", async () => {
+    const destination = join(
+      tmpdir(),
+      `relay-missing-${String(Date.now())}`,
+      "relay.log",
+    );
+    const captured: string[] = [];
+    const spy = vi
+      .spyOn(process.stderr, "write")
+      .mockImplementation(((chunk: unknown) => {
+        captured.push(String(chunk));
+        return true;
+      }) as never);
+    try {
+      const logger = createLogger({ ...BASE, destination });
+      // Серия записей в битый поток не должна превращаться в серию ошибок.
+      logger.error("relay.one");
+      logger.error("relay.two");
+      logger.error("relay.three");
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    } finally {
+      spy.mockRestore();
+    }
+    const output = captured.join("");
+    expect(output).toContain(`cannot write ${destination}`);
+    expect(output.match(/cannot write/gu)).toHaveLength(1);
   });
 });

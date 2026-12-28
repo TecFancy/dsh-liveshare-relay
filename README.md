@@ -134,7 +134,7 @@ HTTP.
 | `RELAY_LOGIN_MAX_ATTEMPTS` | no | `10` | Failed logins per IP per window |
 | `RELAY_LOGIN_WINDOW_MS` | no | `900000` | Login rate-limit window |
 | `RELAY_ADMIN_TOKEN` | no | — | Enables the admin API. Empty disables it (404). |
-| `RELAY_ADMIN_LOCALHOST_ONLY` | no | `true` | Restrict the admin API to loopback addresses. |
+| `RELAY_ADMIN_LOCALHOST_ONLY` | no | `true` | Restrict the admin API to loopback addresses (`127.0.0.0/8`, `::1`). With `RELAY_TRUST_PROXY` the client from `X-Forwarded-For` must be loopback too, so proxied requests need `false` (or an SSH tunnel). |
 | `RELAY_LOG_ENABLED` | no | `false` | Enable structured logging. |
 | `RELAY_LOG_LEVEL` | no | `info` | `error` / `warn` / `info` / `debug` / `trace`. |
 | `RELAY_LOG_FORMAT` | no | `json` | `json` or `text`. |
@@ -171,10 +171,18 @@ Roles:
 | `viewer` | May sign in to read and interact with shared sessions. |
 | `watch-only` | May sign in, but the relay drops the session-input calls for this user on any share (read-only). |
 | `banned` | Authentication is refused outright. |
-| `admin` | May call the admin API, in addition to `RELAY_ADMIN_TOKEN`. |
+| `admin` | Reserved administrator marker. It does **not** authenticate the admin API — the sole admin credential is `RELAY_ADMIN_TOKEN`. It only marks the account, and it counts for the last-admin guard below. |
 
 One account may hold several roles (an owner usually also reads its own shares). Startup only needs
 at least one user; the `owner` role is checked at login time.
+
+A user entry may also carry `disabled: true`. A disabled account signs in nowhere and keeps no
+capabilities: `user disable` deletes its web sessions in the same transaction, and the capability
+lookup treats a disabled account as banned, so a stale cookie cannot view or interact even if it
+were somehow still around. `user export` writes `disabled: true` for such users and `user import`
+honours it. Exported scalars are written as plain values when safe and as JSON strings otherwise, so
+a `displayName` with spaces round-trips. First-start import is a single transaction: either the whole
+`users.yaml` lands or nothing does, and the next start retries.
 
 ### Share policy: interactive vs watch-only
 
@@ -274,14 +282,22 @@ dsh-liveshare-relay share set-policy <shareId> watch-only|interactive
 dsh-liveshare-relay share show-policy <shareId>
 ```
 
-When `--password` is omitted, a random password is generated and printed. The CLI refuses to remove
-or disable the last `owner`/`admin`.
+When `--password` is omitted, a random password is generated and printed. The CLI refuses to remove,
+disable, ban or demote the last account that can still authorize a host (`owner`) or administer the
+relay (`admin`). Holders are counted by capability among **active** accounts: a disabled or banned
+account does not count, so the only working owner cannot be disabled, banned or deleted even if other
+owner rows exist.
 
 ### Admin API
 
 The admin API is disabled while `RELAY_ADMIN_TOKEN` is empty. When set, it is reachable at
-`/__liveshare/admin/*` (loopback-only by default) and authenticated with
-`Authorization: Bearer <token>` or `X-Relay-Admin-Token`. Every action is written to the audit log.
+`/__liveshare/admin/*` and authenticated with `Authorization: Bearer <token>` or
+`X-Relay-Admin-Token`. **That token is the only credential**: no role in the user store — `admin`
+included — authenticates the admin API, and an owner or viewer session cookie is not accepted here.
+With `RELAY_ADMIN_LOCALHOST_ONLY=true` (the default) the request must come from loopback; when
+`RELAY_TRUST_PROXY=true` the client named in `X-Forwarded-For` must be loopback as well, so a reverse
+proxy running on the same machine does not widen the boundary. Every action is written to the audit
+log.
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -301,7 +317,9 @@ The admin API is disabled while `RELAY_ADMIN_TOKEN` is empty. When set, it is re
 Logging is off by default. Enable it with `RELAY_LOG_ENABLED=true` and tune `RELAY_LOG_LEVEL`,
 `RELAY_LOG_FORMAT`, `RELAY_LOG_DEST`, `RELAY_LOG_INCLUDE_META`. Secrets (passwords, tokens,
 credentials, cookies, the admin token) are redacted before output; frame contents are never logged,
-only metadata.
+only metadata. A log destination that cannot be written (missing directory, read-only file system,
+disk full) is reported once on stderr and then skipped — the relay keeps serving instead of dying
+because of its own log file.
 
 ### Authentication providers
 
@@ -340,6 +358,9 @@ clients without `mode=poll` still receive the code through the browser opener.
 
 Route browser and host requests to the same relay process. Up to 1024 attempts live
 in memory. Restarting the process requires a new sign-in for unfinished attempts.
+Polling is bounded twice: 10 polls per second per attempt and 10 polls per second per owner across
+all of that owner's attempts (extra polls answer `503 {error:"retry-later"}` without invalidating the
+attempt), so opening more login forms does not multiply the load one client can cause.
 Issued codes use the configured authorization code lifetime. Avoid logging authorization
 query strings and poll responses.
 
@@ -362,7 +383,10 @@ WebSocket upgrades are forwarded (Caddy does this by default).
 - **Viewer identity is asserted by the relay**, never taken from the request body; share ownership
   is checked on WebSocket registration, so one owner cannot hijack another's share id.
 - **Viewer reads are re-authorized per request**; stopping a share or revoking a viewer takes effect
-  immediately on the next call.
+  immediately on the next call. The capability check (`canView`, `canInteract`) is repeated on every
+  request, so disabling, banning or deleting an account cuts off its live sessions at once, and the
+  watch-only decision is re-taken *after* the request body has been read, so a policy flip from the
+  CLI or the admin API is honoured for the very next frame.
 - **Bounded resources** keep a hostile viewer from growing the relay's memory or owning unlimited
   owner-side streams.
 - The relay is not a general-purpose proxy: only page assets (`index.html`, `assets/`, `plugins/`,

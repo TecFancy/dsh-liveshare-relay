@@ -12,14 +12,14 @@ relay must fail closed rather than guess.
 without breaking the ability to *watch*. The relay does not parse tool traffic — it forwards
 opaque RPC ops — so the filter works on the **op name** and, for `call`, on the **call endpoint**
 (`path`). This table is the single source of truth for that classification (see
-[`src/viewer/policy.ts`](../src/viewer/policy.ts:1)).
+[`src/viewer/policy.ts`](../src/viewer/policy.ts#L1)).
 
 ## Viewer → host ops (the relay's own abstraction)
 
 The viewer client talks to the relay over `POST /__share/rpc` with one of a small set of ops.
 The relay reads `op` (and `id` for streams) for routing and, for `call`, the `path` for the
 read/interactive decision; `body`/`payload` are forwarded verbatim
-([`buildForwardedBody()`](../src/viewer/rpc.ts:203)).
+([`buildForwardedBody()`](../src/viewer/rpc.ts#L203)).
 
 | Op | Direction | Purpose | Allowed in `watch-only`? | What blocking does |
 |---|---|---|---|---|
@@ -31,26 +31,26 @@ read/interactive decision; `body`/`payload` are forwarded verbatim
 | `asset` | viewer → host | Fetch page assets (served via `page.ts`, not this handler) | yes (separate path) | — |
 
 Only `call`/`stream-open`/`stream-next`/`stream-cancel` reach
-[`handleViewerRpc()`](../src/viewer/rpc.ts:56); `asset` is fetched by
-[`viewer/page.ts`](../src/viewer/page.ts:1) directly.
+[`handleViewerRpc()`](../src/viewer/rpc.ts#L56); `asset` is fetched by
+[`viewer/page.ts`](../src/viewer/page.ts#L1) directly.
 
 ## How this was verified
 
 | Claim | Evidence |
 |---|---|
-| The relay's viewer RPC surface is exactly `call`, `stream-open`, `stream-next`, `stream-cancel` | [`SUPPORTED_OPS`](../src/viewer/rpc.ts:35) + [`handleViewerRpc()`](../src/viewer/rpc.ts:56) |
+| The relay's viewer RPC surface is exactly `call`, `stream-open`, `stream-next`, `stream-cancel` | [`SUPPORTED_OPS`](../src/viewer/rpc.ts#L35) + [`handleViewerRpc()`](../src/viewer/rpc.ts#L56) |
 | Viewing (session list/state/page/events) travels over `call`, not over `stream-*` | viewer carrier `installViewerCarrier()` in `@deepseek-ai/dsh-experimental-liveshare-protocol`: every page-side connection call becomes `{op:"call", path:"/api/<namespace>/<method>", body}`, only subscriptions become `stream-open`; host side `answerCall()` in `@deepseek-ai/dsh-experimental-liveshare` derives the endpoint as `pathname.slice("/api/".length)` |
 | `session/prompt` and `session/cancel` are the session-input endpoints | `VIEWER_ENDPOINT_CLASSES` in `@deepseek-ai/dsh-experimental-liveshare` (class `reader-session-input`); the viewer client calls `ctx.remoteAccess.source("session", id, "session/prompt")` |
 | Dropping every `call` breaks viewing | reproduced on the live stand (relay 0.1.1 + DSH 0.3.0-rc.4): with the share in `watch-only` the viewer page listed no sessions at all, because the session list is a `call` |
-| `watch-only` drops the session-input `call`, lets reads and `stream-open` through, without forwarding the dropped frame | integration tests in [`test/http-ws.test.ts`](../test/http-ws.test.ts:1) (`watch-only 过滤` block) |
-| The classification logic itself | unit tests in [`test/policy.test.ts`](../test/policy.test.ts:1) |
+| `watch-only` drops the session-input `call`, lets reads and `stream-open` through, without forwarding the dropped frame | integration tests in [`test/http-ws.test.ts`](../test/http-ws.test.ts#L1) (`watch-only 过滤` block) |
+| The classification logic itself | unit tests in [`test/policy.test.ts`](../test/policy.test.ts#L1) |
 
 ## Verified on a live DSH stand (0.3.0-rc.4)
 
 Reading **does** use `call`. Classification is therefore per endpoint, not per op:
 
 - `call.path` is `/api/<namespace>/<method>`;
-  [`callEndpointOf()`](../src/viewer/policy.ts:77) strips the query string and the `/api/`
+  [`callEndpointOf()`](../src/viewer/policy.ts#L77) strips the query string and the `/api/`
   prefix (`/api/session/prompt` → `session/prompt`).
 - Only the session-input endpoints (`session/prompt`, `session/cancel`) are dropped in
   `watch-only`; every other `call` — the session list/state/page reads and the page-origin
@@ -62,7 +62,7 @@ Other viewer-reachable endpoints (`session/fork`, `session/rename`, `userQuestio
 (`fork` capability, rename only of the viewer's own child fork, `share-viewer` ACL on
 owner-only endpoints), and a relay rule would have to track a growing table of DSH endpoints.
 To change the blocked set, edit `INTERACTIVE_VIEWER_CALL_ENDPOINTS` in
-[`src/viewer/policy.ts`](../src/viewer/policy.ts:59).
+[`src/viewer/policy.ts`](../src/viewer/policy.ts#L59).
 
 Matching is lexical and normalised (query and extra slashes are stripped), so
 `/api/session/prompt/` and `/api//session/prompt` are dropped as well — there is no spelling
@@ -91,5 +91,5 @@ DSH registers a `sessionMode` of `view` or `write`. This is **not** `watch-only`
 The two are independent: the relay stores its own `policy` on the share and never derives one
 from the other. The stored policy is kept across re-registrations: `policy` in the registration URL
 is an explicit host declaration only, and DSH sends none, so a DSH restart or a tunnel reconnect
-never resets `watch-only` to `interactive`. See [`src/viewer/policy.ts`](../src/viewer/policy.ts:1)
-and the `policy` column in [`src/store/index.ts`](../src/store/index.ts:1).
+never resets `watch-only` to `interactive`. See [`src/viewer/policy.ts`](../src/viewer/policy.ts#L1)
+and the `policy` column in [`src/store/index.ts`](../src/store/index.ts#L1).

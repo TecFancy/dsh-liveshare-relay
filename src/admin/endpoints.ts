@@ -23,7 +23,7 @@ import type {
 } from "./service.js";
 import {
   extractAdminToken,
-  isLoopbackRequest,
+  isLocalAdminRequest,
   verifyAdminToken,
 } from "./token.js";
 
@@ -313,7 +313,10 @@ export async function routeAdmin(
     sendJson(res, 404, { error: "not-found" });
     return true;
   }
-  if (deps.localhostOnly && !isLoopbackRequest(req)) {
+  // Граница контура: loopback проверяется и по сокету, и (при `trustProxy`) по
+  // реальному клиенту из заголовков, иначе прокси на этой же машине открывал бы
+  // админ-API кому угодно.
+  if (deps.localhostOnly && !isLocalAdminRequest(req, deps.trustProxy)) {
     sendJson(res, 403, { error: "forbidden" });
     return true;
   }

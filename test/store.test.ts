@@ -673,3 +673,295 @@ describe("migration 幂等性", () => {
     }
   });
 });
+
+describe("UserStore: жизненный цикл аккаунта", () => {
+  const saveSession = (userId: string, token: string): string => {
+    const hash = hashToken(token);
+    stores.sessions.save({
+      sessionHash: hash,
+      userId,
+      scope: "viewer",
+      csrfToken: "csrf",
+      expiresAt: 10_000,
+    });
+    return hash;
+  };
+
+  it("delete() гасит веб-сессии пользователя", () => {
+    stores.users.create({
+      userId: "u1",
+      subjectId: "u1",
+      displayName: "U1",
+      passwordHash: undefined,
+      roles: ["viewer"],
+      now: 1,
+    });
+    const hash = saveSession("u1", "token-delete");
+    expect(stores.users.delete("u1")).toBe(true);
+    expect(stores.sessions.get(hash, 5_000)).toBeUndefined();
+    // Чужие сессии не задеты.
+    stores.users.create({
+      userId: "u2",
+      subjectId: "u2",
+      displayName: "U2",
+      passwordHash: undefined,
+      roles: ["viewer"],
+      now: 1,
+    });
+    const other = saveSession("u2", "token-other");
+    expect(stores.users.delete("u1")).toBe(false);
+    expect(stores.sessions.get(other, 5_000)).toBeDefined();
+  });
+
+  it("updateProfile(disabled: true) гасит веб-сессии, enable обратно их не воскрешает", () => {
+    stores.users.create({
+      userId: "u1",
+      subjectId: "u1",
+      displayName: "U1",
+      passwordHash: undefined,
+      roles: ["owner"],
+      now: 1,
+    });
+    const hash = saveSession("u1", "token-disable");
+    expect(stores.users.updateProfile("u1", { disabled: true }, 2)).toBe(true);
+    expect(stores.sessions.get(hash, 5_000)).toBeUndefined();
+    expect(stores.users.updateProfile("u1", { disabled: false }, 3)).toBe(true);
+    expect(stores.sessions.get(hash, 5_000)).toBeUndefined();
+  });
+
+  it("отключённый аккаунт не имеет capability (banned: true)", () => {
+    stores.users.create({
+      userId: "u1",
+      subjectId: "u1",
+      displayName: "U1",
+      passwordHash: undefined,
+      roles: ["owner"],
+      now: 1,
+    });
+    expect(stores.users.capabilitiesOf("u1").canAuthorizeHost).toBe(true);
+    stores.users.updateProfile("u1", { disabled: true }, 2);
+    const caps = stores.users.capabilitiesOf("u1");
+    expect(caps.canAuthorizeHost).toBe(false);
+    expect(caps.canView).toBe(false);
+    expect(caps.canInteract).toBe(false);
+    expect(caps.banned).toBe(true);
+    // Неизвестный пользователь — вообще без прав, но и не banned.
+    expect(stores.users.capabilitiesOf("nobody")).toEqual({
+      canAuthorizeHost: false,
+      canView: false,
+      canInteract: false,
+      canAdmin: false,
+      banned: false,
+    });
+  });
+
+  it("countActiveWithCapability игнорирует disabled и banned", () => {
+    for (const userId of ["o1", "o2", "o3"]) {
+      stores.users.create({
+        userId,
+        subjectId: userId,
+        displayName: userId,
+        passwordHash: undefined,
+        roles: ["owner"],
+        now: 1,
+      });
+    }
+    expect(stores.users.countActiveWithCapability("canAuthorizeHost")).toBe(3);
+    stores.users.updateProfile("o2", { disabled: true }, 2);
+    stores.users.setRoles("o3", ["owner", "banned"], 3);
+    expect(stores.users.countActiveWithCapability("canAuthorizeHost")).toBe(1);
+    // Счётчик по роли (для отчётов) по-прежнему видит все строки.
+    expect(stores.users.countWithRole("owner")).toBe(3);
+  });
+
+  it("importUsers атомарен: ошибка на середине откатывает весь импорт", () => {
+    stores.db.exec(`
+      CREATE TRIGGER fail_on_boom BEFORE INSERT ON users
+      WHEN NEW.user_id = 'boom'
+      BEGIN SELECT RAISE(ABORT, 'boom'); END;
+    `);
+    expect(() =>
+      stores.users.importUsers(
+        [
+          {
+            userId: "first",
+            subjectId: "first",
+            displayName: "First",
+            passwordHash: undefined,
+            roles: ["viewer"],
+          },
+          {
+            userId: "boom",
+            subjectId: "boom",
+            displayName: "Boom",
+            passwordHash: undefined,
+            roles: ["viewer"],
+          },
+        ],
+        1,
+      ),
+    ).toThrow(/boom/u);
+    // Именно это и важно: недогруженный импорт не оставляет таблицу непустой,
+    // иначе следующий старт уже не вернулся бы к users.yaml.
+    expect(stores.users.isEmpty()).toBe(true);
+    expect(stores.users.get("first")).toBeUndefined();
+    stores.db.exec("DROP TRIGGER fail_on_boom");
+    expect(
+      stores.users.importUsers(
+        [
+          {
+            userId: "first",
+            subjectId: "first",
+            displayName: "First",
+            passwordHash: undefined,
+            roles: ["viewer"],
+          },
+        ],
+        1,
+      ),
+    ).toBe(1);
+    expect(stores.users.get("first")?.displayName).toBe("First");
+  });
+
+  it("importUsers пропускает существующих и переносит disabled", () => {
+    stores.users.create({
+      userId: "keep",
+      subjectId: "keep",
+      displayName: "Original",
+      passwordHash: undefined,
+      roles: ["viewer"],
+      now: 1,
+    });
+    const imported = stores.users.importUsers(
+      [
+        {
+          userId: "keep",
+          subjectId: "keep",
+          displayName: "Changed",
+          passwordHash: undefined,
+          roles: ["owner"],
+        },
+        {
+          userId: "new",
+          subjectId: "new",
+          displayName: "New",
+          passwordHash: undefined,
+          roles: ["viewer"],
+          disabled: true,
+        },
+      ],
+      2,
+    );
+    expect(imported).toBe(1);
+    expect(stores.users.get("keep")?.displayName).toBe("Original");
+    expect(stores.users.get("keep")?.roles).toEqual(["viewer"]);
+    expect(stores.users.get("new")?.disabled).toBe(true);
+  });
+});
+
+describe("ShareStore.saveRegistration: чужими полями владеет релей", () => {
+  const ownerA = {
+    ownerId: "owner-a",
+    subjectId: "sub-a",
+    displayName: "Owner A",
+    providerId: "relay",
+    tenantId: "default",
+  };
+  const ownerB = {
+    ownerId: "owner-b",
+    subjectId: "sub-b",
+    displayName: "Owner B",
+    providerId: "relay",
+    tenantId: "default",
+  };
+  const input = {
+    shareId: "share-reg",
+    ownerId: "owner-a",
+    sessionId: "session-1",
+    sessionTitle: "Session One",
+    accessMode: "open" as const,
+    sessionMode: "view" as const,
+    allowsFork: false,
+    allowedSubjectIds: [] as string[],
+    expiresAt: undefined,
+    ownerDisplayName: "Owner A",
+    dshVersion: "0.3.0-rc.5",
+  };
+
+  beforeEach(() => {
+    stores.owners.upsert(ownerA);
+    stores.owners.upsert(ownerB);
+  });
+
+  it("создаёт шар; без заявленной политики — interactive", () => {
+    const saved = stores.shares.saveRegistration(input, undefined, 1_000);
+    expect(saved).toEqual({
+      created: true,
+      policy: "interactive",
+      previousPolicy: undefined,
+    });
+    const share = stores.shares.get("share-reg");
+    expect(share?.policy).toBe("interactive");
+    expect(share?.createdAt).toBe(1_000);
+    expect(share?.accessVersion).toBe(1);
+    expect(share?.stopped).toBe(false);
+  });
+
+  it("обновление без заявленной политики сохраняет watch-only, stopped и createdAt", () => {
+    stores.shares.saveRegistration(input, "watch-only", 1_000);
+    expect(stores.shares.stop("share-reg", "owner-a")).toBe(true);
+    const saved = stores.shares.saveRegistration(
+      { ...input, sessionTitle: "Renamed" },
+      undefined,
+      2_000,
+    );
+    expect(saved).toEqual({
+      created: false,
+      policy: "watch-only",
+      previousPolicy: "watch-only",
+    });
+    const share = stores.shares.get("share-reg");
+    expect(share?.sessionTitle).toBe("Renamed");
+    expect(share?.createdAt).toBe(1_000);
+    expect(share?.stopped).toBe(true);
+    expect(share?.accessVersion).toBe(3);
+  });
+
+  it("явно заявленная политика применяется и отдаётся как previousPolicy", () => {
+    stores.shares.saveRegistration(input, "watch-only", 1_000);
+    const saved = stores.shares.saveRegistration(input, "interactive", 2_000);
+    expect(saved).toEqual({
+      created: false,
+      policy: "interactive",
+      previousPolicy: "watch-only",
+    });
+    expect(stores.shares.get("share-reg")?.policy).toBe("interactive");
+  });
+
+  it("чужой shareId — ошибка, строка не тронута", () => {
+    stores.shares.saveRegistration(input, "watch-only", 1_000);
+    expect(() =>
+      stores.shares.saveRegistration(
+        { ...input, ownerId: "owner-b" },
+        "interactive",
+        2_000,
+      ),
+    ).toThrow(/another owner/u);
+    const share = stores.shares.get("share-reg");
+    expect(share?.ownerId).toBe("owner-a");
+    expect(share?.policy).toBe("watch-only");
+    expect(share?.accessVersion).toBe(1);
+  });
+
+  it("пустой ownerDisplayName не стирает сохранённое имя", () => {
+    stores.shares.saveRegistration(input, undefined, 1_000);
+    stores.shares.saveRegistration(
+      { ...input, ownerDisplayName: "", dshVersion: undefined },
+      undefined,
+      2_000,
+    );
+    const share = stores.shares.get("share-reg");
+    expect(share?.ownerDisplayName).toBe("Owner A");
+    expect(share?.dshVersion).toBe("0.3.0-rc.5");
+  });
+});

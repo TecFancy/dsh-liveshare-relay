@@ -11,6 +11,7 @@ import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 import {
   capabilitiesOf,
+  NO_CAPABILITIES,
   isUserRole,
   type RoleCapabilities,
   type UserRole,
@@ -271,6 +272,36 @@ function toShareRecord(row: Record<string, unknown>): ShareRecord {
   };
 }
 
+/**
+ * Поля шара, которые приносит регистрация owner.
+ *
+ * Намеренно без `policy`, `stopped` и `createdAt`: ими владеет релей, и
+ * регистрация не должна их перетирать (см. {@link ShareStore.saveRegistration}).
+ */
+export interface ShareRegistrationInput {
+  readonly shareId: string;
+  readonly ownerId: string;
+  readonly sessionId: string;
+  readonly sessionTitle: string;
+  readonly accessMode: "open" | "selected";
+  readonly sessionMode: "view" | "write";
+  readonly allowsFork: boolean;
+  readonly allowedSubjectIds: readonly string[];
+  readonly expiresAt: number | undefined;
+  readonly ownerDisplayName: string;
+  readonly dshVersion: string | undefined;
+}
+
+/** Итог записи шара по регистрации. */
+export interface ShareRegistrationResult {
+  /** Создан ли шар заново (`false` — обновлён существующий). */
+  readonly created: boolean;
+  /** Политика после записи. */
+  readonly policy: SharePolicy;
+  /** Политика до записи; `undefined` для нового шара. */
+  readonly previousPolicy: SharePolicy | undefined;
+}
+
 /** 分享表的读写。 */
 export class ShareStore {
   constructor(private readonly db: DatabaseSync) {}
@@ -345,6 +376,99 @@ export class ShareStore {
         record.shareId,
         record.ownerId,
       );
+  }
+
+  /**
+   * Записать шар по регистрации owner, не перетирая то, чем владеет релей.
+   *
+   * Политику нельзя читать и писать раздельно: `share set-policy` из CLI и админ-API
+   * работают в другом процессе и успевают изменить строку между `get` и `update` —
+   * тогда реконнект DSH молча возвращал бы старое значение. Здесь всё в одной
+   * транзакции, а `declaredPolicy === undefined` значит «не менять»: DSH политику не
+   * заявляет, так что `watch-only` переживает рестарт хоста. Поля `stopped` и
+   * `created_at` принадлежат релею и при обновлении не трогаются.
+   * @param input - поля регистрации (без policy/stopped/createdAt).
+   * @param declaredPolicy - политика, заявленная хостом, или undefined.
+   * @param now - текущее время (для нового шара).
+   * @returns признак создания и политика до/после записи.
+   * @throws {Error} если shareId уже принадлежит другому owner.
+   */
+  saveRegistration(
+    input: ShareRegistrationInput,
+    declaredPolicy: SharePolicy | undefined,
+    now: number,
+  ): ShareRegistrationResult {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.db
+        .prepare("SELECT owner_id, policy FROM shares WHERE share_id = ?")
+        .get(input.shareId) as
+        | { owner_id: string; policy: string }
+        | undefined;
+      if (row === undefined) {
+        const policy: SharePolicy = declaredPolicy ?? "interactive";
+        this.db
+          .prepare(
+            `INSERT INTO shares (share_id, owner_id, session_id, session_title, access_mode, session_mode, policy,
+               allows_fork, allowed_subject_ids, expires_at, stopped, created_at, access_version,
+               owner_display_name, dsh_version)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?)`,
+          )
+          .run(
+            input.shareId,
+            input.ownerId,
+            input.sessionId,
+            input.sessionTitle,
+            input.accessMode,
+            input.sessionMode,
+            policy,
+            input.allowsFork ? 1 : 0,
+            JSON.stringify(input.allowedSubjectIds),
+            input.expiresAt ?? null,
+            now,
+            input.ownerDisplayName,
+            emptyToNull(input.dshVersion),
+          );
+        this.db.exec("COMMIT");
+        return { created: true, policy, previousPolicy: undefined };
+      }
+      if (row.owner_id !== input.ownerId) {
+        throw new Error(
+          `share ${input.shareId} already belongs to another owner`,
+        );
+      }
+      const previousPolicy: SharePolicy =
+        row.policy === "watch-only" ? "watch-only" : "interactive";
+      const policy: SharePolicy = declaredPolicy ?? previousPolicy;
+      this.db
+        .prepare(
+          `UPDATE shares SET session_id = ?, session_title = ?, access_mode = ?, session_mode = ?,
+             policy = ?, allows_fork = ?, allowed_subject_ids = ?, expires_at = ?,
+             owner_display_name = COALESCE(NULLIF(?, ''), owner_display_name),
+             dsh_version = COALESCE(?, dsh_version),
+             access_version = access_version + 1
+           WHERE share_id = ? AND owner_id = ?`,
+        )
+        .run(
+          input.sessionId,
+          input.sessionTitle,
+          input.accessMode,
+          input.sessionMode,
+          policy,
+          input.allowsFork ? 1 : 0,
+          JSON.stringify(input.allowedSubjectIds),
+          input.expiresAt ?? null,
+          emptyToNull(input.ownerDisplayName),
+          emptyToNull(input.dshVersion),
+          input.shareId,
+          input.ownerId,
+        );
+      this.db.exec("COMMIT");
+      return { created: false, policy, previousPolicy };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   /** 按 shareId 读取。 */
@@ -819,28 +943,36 @@ export class UserStore {
   create(input: CreateUserInput): void {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      this.db
-        .prepare(
-          `INSERT INTO users (user_id, subject_id, display_name, password_hash, provider_id, tenant_id, disabled, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          input.userId,
-          input.subjectId,
-          input.displayName,
-          input.passwordHash ?? null,
-          input.providerId ?? "local",
-          input.tenantId ?? "default",
-          input.disabled === true ? 1 : 0,
-          input.now,
-          input.now,
-        );
-      this.setRolesInternal(input.userId, input.roles);
+      this.createInternal(input);
       this.db.exec("COMMIT");
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
     }
+  }
+
+  /**
+   * Вставка пользователя с ролями без своей транзакции.
+   * @param input - данные пользователя.
+   */
+  private createInternal(input: CreateUserInput): void {
+    this.db
+      .prepare(
+        `INSERT INTO users (user_id, subject_id, display_name, password_hash, provider_id, tenant_id, disabled, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.userId,
+        input.subjectId,
+        input.displayName,
+        input.passwordHash ?? null,
+        input.providerId ?? "local",
+        input.tenantId ?? "default",
+        input.disabled === true ? 1 : 0,
+        input.now,
+        input.now,
+      );
+    this.setRolesInternal(input.userId, input.roles);
   }
 
   /** Найти пользователя по id. */
@@ -870,12 +1002,23 @@ export class UserStore {
     return row !== undefined;
   }
 
-  /** Capabilities пользователя, выведенные из его ролей. */
+  /**
+   * Capabilities пользователя, выведенные из его ролей.
+   *
+   * Отключённый аккаунт прав не имеет вовсе (`banned: true` — «аутентификация
+   * запрещена полностью»), даже если роли в таблице остались: иначе disable был бы
+   * косметикой, а живая сессия продолжала бы работать.
+   * @param userId - id пользователя.
+   * @returns capability-матрица; `NO_CAPABILITIES` для неизвестного/отключённого.
+   */
   capabilitiesOf(userId: string): RoleCapabilities {
-    return capabilitiesOf(this.rolesOf(userId));
+    const user = this.get(userId);
+    if (user === undefined) return NO_CAPABILITIES;
+    if (user.disabled) return { ...NO_CAPABILITIES, banned: true };
+    return capabilitiesOf(user.roles);
   }
 
-  /** Сколько пользователей имеют данную роль (для защиты последнего owner/admin). */
+  /** Сколько пользователей имеют данную роль (без учёта disabled). */
   countWithRole(role: UserRole): number {
     const row = this.db
       .prepare("SELECT COUNT(*) AS n FROM user_roles WHERE role = ?")
@@ -883,6 +1026,27 @@ export class UserStore {
       n: number;
     };
     return Number(row.n);
+  }
+
+  /**
+   * Сколько **активных** пользователей обладают capability.
+   *
+   * Носители считаются по capability, а не по имени роли: «последний owner» — это
+   * последний, кто может авторизовать хост, а отключённые и забаненные аккаунты
+   * считать нельзя (иначе disable последнего owner'а прошёл бы как «владелец ещё
+   * есть», и управлять релеем стало бы некем).
+   * @param capability - имя capability из матрицы ролей.
+   * @returns число активных носителей.
+   */
+  countActiveWithCapability(
+    capability: Exclude<keyof RoleCapabilities, "banned">,
+  ): number {
+    let count = 0;
+    for (const user of this.list()) {
+      if (user.disabled) continue;
+      if (capabilitiesOf(user.roles)[capability]) count += 1;
+    }
+    return count;
   }
 
   /** Пусто ли хранилище пользователей (для решения об импорте YAML). */
@@ -893,7 +1057,17 @@ export class UserStore {
     return Number(row.n) === 0;
   }
 
-  /** Обновить профиль (displayName, disabled). */
+  /**
+   * Обновить профиль (displayName, disabled).
+   *
+   * Отключение гасит и веб-сессии пользователя в той же транзакции: иначе после
+   * `enable` старые cookie оживали бы, а до `enable` их всё равно отсекает
+   * `capabilitiesOf()` (disabled → без прав). Включение обратно требует нового входа.
+   * @param userId - id пользователя.
+   * @param patch - изменения.
+   * @param now - текущее время.
+   * @returns был ли обновлён пользователь.
+   */
   updateProfile(userId: string, patch: UserProfilePatch, now: number): boolean {
     const fields: string[] = ["updated_at = ?"];
     const values: (string | number)[] = [now];
@@ -906,10 +1080,22 @@ export class UserStore {
       values.push(patch.disabled ? 1 : 0);
     }
     values.push(userId);
-    const result = this.db
-      .prepare(`UPDATE users SET ${fields.join(", ")} WHERE user_id = ?`)
-      .run(...values);
-    return Number(result.changes) > 0;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = this.db
+        .prepare(`UPDATE users SET ${fields.join(", ")} WHERE user_id = ?`)
+        .run(...values);
+      if (patch.disabled === true) {
+        this.db
+          .prepare("DELETE FROM web_sessions WHERE user_id = ?")
+          .run(userId);
+      }
+      this.db.exec("COMMIT");
+      return Number(result.changes) > 0;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   /** Заменить хеш пароля. */
@@ -939,16 +1125,40 @@ export class UserStore {
     }
   }
 
-  /** Удалить пользователя (роли уходят каскадом). */
+  /**
+   * Удалить пользователя (роли уходят каскадом).
+   *
+   * Веб-сессии уходят вместе с ним в той же транзакции. У `web_sessions` нет FK на
+   * `users` (сессии переживают перезапуск и не должны зависеть от PRAGMA), поэтому
+   * удалять их нужно здесь явно — иначе cookie удалённого аккаунта оставалась бы
+   * валидной для проверок, которые смотрят только в `web_sessions`.
+   * @param userId - id пользователя.
+   * @returns был ли пользователь.
+   */
   delete(userId: string): boolean {
-    const result = this.db
-      .prepare("DELETE FROM users WHERE user_id = ?")
-      .run(userId);
-    return Number(result.changes) > 0;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db
+        .prepare("DELETE FROM web_sessions WHERE user_id = ?")
+        .run(userId);
+      const result = this.db
+        .prepare("DELETE FROM users WHERE user_id = ?")
+        .run(userId);
+      this.db.exec("COMMIT");
+      return Number(result.changes) > 0;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   /**
    * Импортировать пользователей, пропуская уже существующие.
+   *
+   * Импорт атомарный: половинчатая загрузка оставила бы таблицу непустой, а
+   * `bootstrapUsersFromYaml` импортирует только в пустое хранилище — то есть
+   * недогруженный users.yaml больше никогда бы не применился. Ошибка → откат →
+   * следующий старт повторит импорт целиком.
    * @param records - импортируемые записи.
    * @param now - текущее время.
    * @returns сколько пользователей реально добавлено.
@@ -957,13 +1167,21 @@ export class UserStore {
     records: readonly Omit<CreateUserInput, "now">[],
     now: number,
   ): number {
-    let imported = 0;
-    for (const record of records) {
-      if (this.get(record.userId) !== undefined) continue;
-      this.create({ ...record, now });
-      imported += 1;
+    if (records.length === 0) return 0;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      let imported = 0;
+      for (const record of records) {
+        if (this.get(record.userId) !== undefined) continue;
+        this.createInternal({ ...record, now });
+        imported += 1;
+      }
+      this.db.exec("COMMIT");
+      return imported;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
     }
-    return imported;
   }
 
   private toStoredUser(row: Record<string, unknown>): StoredUser {

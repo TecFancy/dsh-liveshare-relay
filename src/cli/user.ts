@@ -76,6 +76,7 @@ function exportUsers(stores: Stores, path: string): number {
       displayName: user.displayName,
       passwordHash: user.passwordHash,
       roles: [...user.roles],
+      disabled: user.disabled,
     });
   }
   writeFileSync(path, exportUsersYaml(records), "utf8");

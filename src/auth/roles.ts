@@ -35,7 +35,14 @@ export interface RoleCapabilities {
   readonly canView: boolean;
   /** Может отправлять write-действия внутри шара. */
   readonly canInteract: boolean;
-  /** Может обращаться к админ-API. */
+  /**
+   * Зарезервированный маркер роли `admin`.
+   *
+   * Админ-API эта capability **не открывает**: его единственный credential —
+   * `RELAY_ADMIN_TOKEN`, и никакая роль в базе его не заменяет. Capability
+   * осталась, чтобы матрица ролей была полной и чтобы отчёт/аудит показывали
+   * «администраторов» релея.
+   */
   readonly canAdmin: boolean;
   /** Заблокирован: аутентификация запрещена полностью. */
   readonly banned: boolean;

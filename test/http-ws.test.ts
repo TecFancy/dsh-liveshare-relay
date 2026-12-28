@@ -7,6 +7,7 @@
 
 import { describe, expect, it, beforeAll, afterAll } from "vitest";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -2466,5 +2467,181 @@ describe("owner login polling", () => {
     });
     expect(await poll()).toEqual({ status: "expired" });
     expect((await approve()).status).toBe(409);
+  });
+});
+
+describe("отзыв доступа на лету: capability и снимок политики", () => {
+  const rpc = (shareId: string, cookie: string, body: unknown) =>
+    fetch(`${baseUrl}/__share/rpc?shareId=${shareId}`, {
+      method: "POST",
+      headers: {
+        cookie: `relay_viewer_session=${cookie}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(body),
+    });
+
+  /** Создать зрителя с паролем и получить его viewer-cookie. */
+  const createViewer = async (
+    userId: string,
+    password: string,
+  ): Promise<string> => {
+    relay.stores.users.create({
+      userId,
+      subjectId: userId,
+      displayName: userId,
+      passwordHash: await hashPassword(password),
+      roles: ["viewer"],
+      now: Date.now(),
+    });
+    const res = await fetch(`${baseUrl}/__liveshare/viewer-login`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ user: userId, password, returnTo: "/" }),
+      redirect: "manual",
+    });
+    return extractCookie(res, "relay_viewer_session");
+  };
+
+  it("disabled: живая сессия гаснет, rpc отвечает 401", async () => {
+    const cookie = await createViewer("dave", "dave-password-789");
+    const shareId = "share-revoke-disabled";
+    await registerTunnel(
+      shareId,
+      "gateway-revoke-disabled",
+      undefined,
+      undefined,
+      () => ({ status: 200, body: { ok: true } }),
+    );
+    const call = { op: "call", path: "/api/session/list", body: {} };
+    expect((await rpc(shareId, cookie, call)).status).toBe(200);
+
+    expect(
+      relay.stores.users.updateProfile("dave", { disabled: true }, Date.now()),
+    ).toBe(true);
+    const after = await rpc(shareId, cookie, call);
+    expect(after.status).toBe(401);
+    expect(await after.json()).toEqual({ error: "sign-in-expired" });
+  });
+
+  it("banned: сессия жива в БД, но прав нет — 401", async () => {
+    const cookie = await createViewer("erin", "erin-password-789");
+    const shareId = "share-revoke-banned";
+    await registerTunnel(
+      shareId,
+      "gateway-revoke-banned",
+      undefined,
+      undefined,
+      () => ({ status: 200, body: { ok: true } }),
+    );
+    const call = { op: "call", path: "/api/session/list", body: {} };
+    expect(relay.stores.users.setRoles("erin", ["banned"], Date.now())).toBe(
+      true,
+    );
+    // Cookie не удалена: 401 даёт именно проверка capability, а не пропавшая сессия.
+    expect(relay.sessions.verify(cookie, "viewer", Date.now())).toBeDefined();
+    expect((await rpc(shareId, cookie, call)).status).toBe(401);
+    // Роль вернули — доступ вернулся вместе с ней.
+    expect(relay.stores.users.setRoles("erin", ["viewer"], Date.now())).toBe(
+      true,
+    );
+    expect((await rpc(shareId, cookie, call)).status).toBe(200);
+  });
+
+  /** Послать тело двумя частями и поменять политику между ними. */
+  const rpcSplit = (
+    shareId: string,
+    cookie: string,
+    payload: string,
+    mutate: () => void,
+  ): Promise<{ status: number; body: string }> =>
+    new Promise((resolve, reject) => {
+      const url = new URL(`${baseUrl}/__share/rpc?shareId=${shareId}`);
+      const req = httpRequest(
+        {
+          hostname: url.hostname,
+          port: url.port,
+          path: `${url.pathname}${url.search}`,
+          method: "POST",
+          headers: {
+            cookie: `relay_viewer_session=${cookie}`,
+            "content-type": "application/json",
+            "content-length": String(Buffer.byteLength(payload)),
+          },
+        },
+        (res) => {
+          let body = "";
+          res.setEncoding("utf8");
+          res.on("data", (chunk: string) => {
+            body += chunk;
+          });
+          res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+        },
+      );
+      req.on("error", reject);
+      const half = Math.floor(payload.length / 2);
+      req.write(payload.slice(0, half));
+      // К этому моменту релей уже принял запрос (checkAccess прошёл), а тело ещё
+      // читается — окно, в котором политика успевает измениться.
+      setTimeout(() => {
+        mutate();
+        req.end(payload.slice(half));
+      }, 60);
+    });
+
+  it("watch-only → interactive на середине чтения тела: кадр проходит", async () => {
+    const shareId = "share-policy-mid-interactive";
+    const frames: string[] = [];
+    await registerTunnel(
+      shareId,
+      "gateway-policy-mid-interactive",
+      undefined,
+      { policy: "watch-only" },
+      (frame) => {
+        frames.push(`${frame.body?.op ?? ""} ${frame.body?.path ?? ""}`);
+        return { status: 200, body: { ok: true } };
+      },
+    );
+    const payload = JSON.stringify({
+      op: "call",
+      path: "/api/session/prompt",
+      body: {},
+    });
+    const res = await rpcSplit(shareId, viewerCookie, payload, () => {
+      relay.stores.shares.setPolicy(shareId, "interactive");
+    });
+    expect(res.status).toBe(200);
+    expect(frames).toEqual(["call /api/session/prompt"]);
+  });
+
+  it("interactive → watch-only на середине чтения тела: кадр дропается", async () => {
+    const shareId = "share-policy-mid-watchonly";
+    const frames: string[] = [];
+    await registerTunnel(
+      shareId,
+      "gateway-policy-mid-watchonly",
+      undefined,
+      undefined,
+      (frame) => {
+        frames.push(`${frame.body?.op ?? ""} ${frame.body?.path ?? ""}`);
+        return { status: 200, body: { ok: true } };
+      },
+    );
+    const payload = JSON.stringify({
+      op: "call",
+      path: "/api/session/prompt",
+      body: {},
+    });
+    const res = await rpcSplit(shareId, viewerCookie, payload, () => {
+      relay.stores.shares.setPolicy(shareId, "watch-only");
+    });
+    expect(res.status).toBe(403);
+    expect(JSON.parse(res.body)).toEqual({
+      error: {
+        code: WATCH_ONLY_DENIED_CODE,
+        message: denyTexts("en").policy,
+      },
+    });
+    expect(frames).toEqual([]);
   });
 });

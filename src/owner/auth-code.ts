@@ -59,10 +59,27 @@ function matches(a: PollRequest, b: PollRequest): boolean {
     a.origin === b.origin && a.ownerId === b.ownerId;
 }
 
+/** Сколько поллингов в секунду суммарно разрешено одному owner'у. */
+const MAX_POLLS_PER_OWNER = 10;
+
+/** Бюджет поллинга одного owner'а в текущем окне. */
+interface OwnerPollBudget {
+  windowStart: number;
+  polls: number;
+}
+
 /** owner 授权服务。 */
 export class OwnerAuthService {
   // Keep plaintext out of SQLite. Only an authenticated authorization page allocates a slot.
   private readonly attempts = new Map<string, PollAttempt>();
+  /**
+   * Суммарный бюджет поллинга на owner'а.
+   *
+   * Лимит на попытку (`attempt.polls`) не мешает плодить сами попытки: `beginPoll`
+   * пускает до 1024 штук, и каждая поллит независимо. Без бюджета на owner'а один
+   * клиент удесятеряет нагрузку и обходит лимит, просто открыв больше форм.
+   */
+  private readonly ownerPolls = new Map<string, OwnerPollBudget>();
 
   beginPoll(request: PollRequest, now: number): boolean {
     const current = this.attempts.get(request.state);
@@ -97,15 +114,40 @@ export class OwnerAuthService {
       attempt.polls = 0;
     }
     if (attempt.polls >= 10) return undefined;
+    if (!this.takeOwnerPoll(attempt.request.ownerId, now)) return undefined;
     attempt.polls++;
     return attempt.issued
       ? { status: 'issued', code: attempt.issued.code } as const
       : { status: 'pending' } as const;
   }
 
+  /**
+   * Списать один поллинг из бюджета owner'а.
+   * @param ownerId - id owner'а.
+   * @param now - текущее время.
+   * @returns true, если поллинг разрешён.
+   */
+  private takeOwnerPoll(ownerId: string, now: number): boolean {
+    const budget = this.ownerPolls.get(ownerId);
+    if (budget === undefined || now - budget.windowStart >= 1000) {
+      if (this.ownerPolls.size >= 1024) this.pruneOwnerPolls(now);
+      this.ownerPolls.set(ownerId, { windowStart: now, polls: 1 });
+      return true;
+    }
+    if (budget.polls >= MAX_POLLS_PER_OWNER) return false;
+    budget.polls += 1;
+    return true;
+  }
+
   private pruneAttempts(now: number): void {
     for (const [state, attempt] of this.attempts) {
       if (attempt.expiresAt <= now) this.attempts.delete(state);
+    }
+  }
+
+  private pruneOwnerPolls(now: number): void {
+    for (const [ownerId, budget] of this.ownerPolls) {
+      if (now - budget.windowStart >= 1000) this.ownerPolls.delete(ownerId);
     }
   }
 
@@ -208,6 +250,7 @@ export class OwnerAuthService {
   /** 清理过期授权码。 */
   prune(now: number): void {
     this.pruneAttempts(now);
+    this.pruneOwnerPolls(now);
     this.authCodes.prune(now);
   }
 }

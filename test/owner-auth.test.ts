@@ -491,4 +491,32 @@ describe("owner login polling", () => {
       "pending",
     );
   });
+
+  it("bounds polling per owner across parallel attempts", () => {
+    const second = { ...request, state: "second-budget" };
+    const foreign = { ...request, state: "third-budget", ownerId: "other-owner" };
+    service.beginPoll(request, 0);
+    service.beginPoll(second, 0);
+    service.beginPoll(foreign, 0);
+    // 10 поллингов в секунду суммарно на owner'а, а не на попытку.
+    for (let i = 0; i < 5; i++) {
+      expect(service.poll(request.state, request.instance, 1)).toEqual({
+        status: "pending",
+      });
+      expect(service.poll(second.state, second.instance, 1)).toEqual({
+        status: "pending",
+      });
+    }
+    // 11-й в том же окне — transient-отказ; попытки при этом живы.
+    expect(service.poll(request.state, request.instance, 1)).toBeUndefined();
+    expect(service.poll(second.state, second.instance, 1)).toBeUndefined();
+    // Чужой owner бюджетом не делится.
+    expect(service.poll(foreign.state, foreign.instance, 1)).toEqual({
+      status: "pending",
+    });
+    // Следующее окно снова открыто.
+    expect(service.poll(request.state, request.instance, 2000)).toEqual({
+      status: "pending",
+    });
+  });
 });

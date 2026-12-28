@@ -19,6 +19,19 @@ import {
 } from "./messages.js";
 import type { SharePolicy } from "./policy.js";
 
+/** Снимок политики доступа для одного запроса. */
+export interface ViewerPolicySnapshot {
+  /** Политика шара. */
+  readonly policy: SharePolicy;
+  /**
+   * Эффективный режим «только чтение»: шар `watch-only` или пользователь без
+   * `canInteract`. Само решение о дропе принимает он; `policy` нужен только для
+   * текста отказа (`watch-only` — «действует политика доступа к сеансу»,
+   * `interactive` при `watchOnly: true` — «ограничение учётной записи»).
+   */
+  readonly watchOnly: boolean;
+}
+
 /** viewer RPC 的依赖。 */
 export interface ViewerRpcDeps {
   readonly tunnel: TunnelManager;
@@ -26,17 +39,16 @@ export interface ViewerRpcDeps {
   readonly streams: import("./streams.js").StreamTracker;
   readonly now: () => number;
   /**
-   * Эффективный режим «только чтение» для этого запроса (шар `watch-only` или
-   * пользователь без `canInteract`). Вычисляется вызывающим на каждый запрос,
-   * поэтому смена политики на лету применяется без разрыва соединения.
+   * Свежий снимок доступа для этого запроса; `undefined` — доступ отозван
+   * (шара нет, истёк срок, остановлен, зритель потерял `canView`).
+   *
+   * Вызывается **после** чтения тела запроса, а не до: `readJson` — это `await`,
+   * и за это время политику могли переключить в `interactive` (`share set-policy`
+   * из CLI или админ-API, другой процесс). Решение по снимку, снятому до чтения
+   * тела, пропустило бы интерактивный кадр в `watch-only`-шаре — то есть ровно
+   * то, что политика должна блокировать.
    */
-  readonly watchOnly: boolean;
-  /**
-   * Политика шара. Нужна только для текста отказа: `watch-only` — «действует политика
-   * доступа к сеансу», `interactive` при `watchOnly: true` — «ограничение учётной записи».
-   * Само решение о дропе принимает `watchOnly`.
-   */
-  readonly policy: SharePolicy;
+  readonly policyNow: () => ViewerPolicySnapshot | undefined;
   /** Аудит: пишем отклонённые кадры (тип, пользователь, шар; без содержимого). */
   readonly audit: AuditStore;
   /** Лимит на флуд отклонёнными кадрами в минуту на зрителя. */
@@ -102,7 +114,15 @@ export async function handleViewerRpc(
   // `call` — это не только ввод: чтение сессий (`/api/session/list`, `/api/session/state`,
   // …) идёт тем же op, поэтому решение принимает `isReadOnlyViewerRequest` по эндпоинту.
   const path = typeof record["path"] === "string" ? record["path"] : "";
-  if (deps.watchOnly && !isReadOnlyViewerRequest(op, path)) {
+  // Снимок доступа берём после чтения тела: пока шёл `readJson`, политику могли
+  // переключить в `interactive` — тогда интерактивный кадр обязан пройти (а при
+  // отзыве доступа — не пройти вовсе).
+  const snapshot = deps.policyNow();
+  if (snapshot === undefined) {
+    sendJson(res, 403, { error: "access-revoked" });
+    return;
+  }
+  if (snapshot.watchOnly && !isReadOnlyViewerRequest(op, path)) {
     const now = deps.now();
     // Защита от флуда: серия отказов от одного зрителя блокируется на окно лимита.
     if (deps.denyLimiter.isBlocked(viewerKey, now)) {
@@ -128,7 +148,7 @@ export async function handleViewerRpc(
     sendJson(res, 403, {
       error: {
         code: WATCH_ONLY_DENIED_CODE,
-        message: deps.policy === "watch-only" ? texts.policy : texts.account,
+        message: snapshot.policy === "watch-only" ? texts.policy : texts.account,
       },
     });
     return;

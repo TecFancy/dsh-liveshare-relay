@@ -79,6 +79,16 @@ Do **not** add HTTP Basic Auth in front of this relay: it authenticates owners i
 (login + PKCE + signed credentials). A proxy-level password would only break the DSH
 share popup and does not add a second security boundary.
 
+The admin API is token-only: `RELAY_ADMIN_TOKEN` is the sole credential and no role in
+the user store authenticates it. Keep `RELAY_ADMIN_LOCALHOST_ONLY=true` (the default)
+on a proxied deployment: the relay then accepts admin requests only when both the TCP
+peer and, with `RELAY_TRUST_PROXY=true`, the `X-Forwarded-For` client are loopback, so
+`https://relay.example.com/__liveshare/admin/*` from the internet is refused with `403`
+before the token is even looked at. Operate the admin API locally instead — on the relay
+host, over an SSH tunnel (`ssh -L 8787:127.0.0.1:8787 relay-host`), or from a shell that
+runs the CLI. Set `RELAY_ADMIN_LOCALHOST_ONLY=false` only if the admin API really has to
+be reachable through the proxy; the token is then the only boundary.
+
 ## 5. Point DSH at the relay
 
 In the DSH share dialog, enter the relay base URL (`https://relay.example.com`) once; the
