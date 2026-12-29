@@ -7,10 +7,15 @@
 
 import { writeFileSync } from "node:fs";
 import { AdminService, MIN_PASSWORD_LENGTH } from "../admin/service.js";
+import { DEFAULT_INVITE_TTL_MS } from "../admin/invites.js";
 import { exportUsersYaml, loadUsers, type UserRecord } from "../auth/users.js";
 import type { UserRole } from "../auth/roles.js";
+import { SessionService } from "../auth/session.js";
 import { randomToken } from "../shared/crypto.js";
 import type { StoredUser, Stores } from "../store/index.js";
+
+/** `actorKey` CLI-команд в аудите. */
+const CLI_ACTOR = "cli";
 
 /** Результат разбора аргументов. */
 interface ParsedArgs {
@@ -105,6 +110,11 @@ export async function runUserCommand(
     users: stores.users,
     shares: stores.shares,
     audit: stores.audit,
+    invites: stores.invites,
+    // TTL не используется: CLI только отзывает сессии, не выпускает их.
+    sessions: new SessionService(stores.sessions, 0),
+    publicUrl: process.env["RELAY_PUBLIC_URL"] ?? "",
+    inviteTtlMs: DEFAULT_INVITE_TTL_MS,
     now: () => Date.now(),
   });
   const now = Date.now();
@@ -128,12 +138,15 @@ export async function runUserCommand(
       }
       const roles = parsed.flags.get("role") ?? ["viewer"];
       const displayName = firstFlag(parsed, "display-name");
-      const outcome = await service.createUser({
-        userId,
-        roles: [...roles],
-        password,
-        ...(displayName === undefined ? {} : { displayName }),
-      });
+      const outcome = await service.createUser(
+        {
+          userId,
+          roles: [...roles],
+          password,
+          ...(displayName === undefined ? {} : { displayName }),
+        },
+        CLI_ACTOR,
+      );
       if (!outcome.ok) {
         fail(`error: ${outcome.error}`);
         return 1;
@@ -148,7 +161,7 @@ export async function runUserCommand(
         fail("usage: user remove <id>");
         return 2;
       }
-      const outcome = service.deleteUser(userId);
+      const outcome = service.deleteUser(userId, CLI_ACTOR);
       if (!outcome.ok) {
         fail(`error: ${outcome.error}`);
         return 1;
@@ -173,7 +186,7 @@ export async function runUserCommand(
       }
       const generated = firstFlag(parsed, "password") === undefined;
       const password = firstFlag(parsed, "password") ?? randomToken(16);
-      const outcome = await service.resetPassword(userId, password);
+      const outcome = await service.resetPassword(userId, password, CLI_ACTOR);
       if (!outcome.ok) {
         fail(`error: ${outcome.error}`);
         return 1;
@@ -200,7 +213,7 @@ export async function runUserCommand(
         if (remove) current.delete(role as UserRole);
         else current.add(role as UserRole);
       }
-      const outcome = service.setRoles(userId, [...current]);
+      const outcome = service.setRoles(userId, [...current], CLI_ACTOR);
       if (!outcome.ok) {
         fail(`error: ${outcome.error}`);
         return 1;
@@ -215,9 +228,11 @@ export async function runUserCommand(
         fail(`usage: user ${command} <id>`);
         return 2;
       }
-      const outcome = service.updateUser(userId, {
-        disabled: command === "disable",
-      });
+      const outcome = service.updateUser(
+        userId,
+        { disabled: command === "disable" },
+        CLI_ACTOR,
+      );
       if (!outcome.ok) {
         fail(`error: ${outcome.error}`);
         return 1;

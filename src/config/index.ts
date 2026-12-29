@@ -6,6 +6,11 @@
  */
 
 import type { LogConfig, LogFormat, LogLevel } from "../log/index.js";
+import {
+  DEFAULT_INVITE_TTL_MS,
+  MAX_INVITE_TTL_MS,
+  MIN_INVITE_TTL_MS,
+} from "../admin/invites.js";
 
 /** 一个 Relay 实例的完整配置。 */
 export interface RelayConfig {
@@ -57,6 +62,10 @@ export interface RelayConfig {
   readonly adminToken: string;
   /** Ограничить админ-API loopback-адресами. */
   readonly adminLocalhostOnly: boolean;
+  /** Включает веб-панель `/__liveshare/admin-ui/*`; `false` → 404 для всех. */
+  readonly adminUiEnabled: boolean;
+  /** TTL приглашения по умолчанию (миллисекунды, 1 ч…365 сут). */
+  readonly inviteTtlMs: number;
   /** Включённые провайдеры аутентификации (порядок = приоритет). */
   readonly authProviders: readonly string[];
 }
@@ -92,6 +101,8 @@ const DEFAULTS = {
   logIncludeMeta: true,
   adminToken: "",
   adminLocalhostOnly: true,
+  adminUiEnabled: false,
+  inviteTtlMs: DEFAULT_INVITE_TTL_MS,
   authProviders: "local-password",
 } as const;
 
@@ -374,6 +385,18 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RelayConfig {
       env,
       "RELAY_ADMIN_LOCALHOST_ONLY",
       DEFAULTS.adminLocalhostOnly,
+    ),
+    adminUiEnabled: readBool(
+      env,
+      "RELAY_ADMIN_UI_ENABLED",
+      DEFAULTS.adminUiEnabled,
+    ),
+    inviteTtlMs: readInt(
+      env,
+      "RELAY_INVITE_TTL_MS",
+      DEFAULTS.inviteTtlMs,
+      MIN_INVITE_TTL_MS,
+      MAX_INVITE_TTL_MS,
     ),
     authProviders: readString(
       env,

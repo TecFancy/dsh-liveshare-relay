@@ -222,6 +222,10 @@ export function createRelay(config: RelayConfig): Relay {
     users: stores.users,
     shares: stores.shares,
     audit: stores.audit,
+    invites: stores.invites,
+    sessions,
+    publicUrl: config.publicUrl,
+    inviteTtlMs: config.inviteTtlMs,
     now,
   });
   const adminDeps: AdminDeps = {

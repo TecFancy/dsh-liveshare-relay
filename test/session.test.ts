@@ -69,6 +69,52 @@ describe('SessionService', () => {
     expect(a.token).not.toBe(b.token);
     expect(a.csrfToken).not.toBe(b.csrfToken);
   });
+
+  it('签发并校验 admin session', () => {
+    const issued = sessions.issue('admin-1', 'admin', 1_000);
+    const record = sessions.verify(issued.token, 'admin', 2_000);
+    expect(record?.userId).toBe('admin-1');
+    expect(record?.scope).toBe('admin');
+  });
+
+  it('admin session 不能当 owner 或 viewer session 用', () => {
+    const issued = sessions.issue('admin-1', 'admin', 1_000);
+    expect(sessions.verify(issued.token, 'owner', 2_000)).toBeUndefined();
+    expect(sessions.verify(issued.token, 'viewer', 2_000)).toBeUndefined();
+  });
+
+  it('viewer 和 owner session 不能当 admin session 用', () => {
+    const viewer = sessions.issue('user-1', 'viewer', 1_000);
+    const owner = sessions.issue('user-1', 'owner', 1_000);
+    expect(sessions.verify(viewer.token, 'admin', 2_000)).toBeUndefined();
+    expect(sessions.verify(owner.token, 'admin', 2_000)).toBeUndefined();
+  });
+
+  it('revokeUser 撤销用户全部 session 且不影响 других', () => {
+    const viewer = sessions.issue('user-1', 'viewer', 1_000);
+    const owner = sessions.issue('user-1', 'owner', 1_000);
+    const other = sessions.issue('user-2', 'viewer', 1_000);
+    sessions.revokeUser('user-1');
+    expect(sessions.verify(viewer.token, 'viewer', 2_000)).toBeUndefined();
+    expect(sessions.verify(owner.token, 'owner', 2_000)).toBeUndefined();
+    expect(sessions.verify(other.token, 'viewer', 2_000)?.userId).toBe('user-2');
+  });
+
+  it('SessionStore.get 对未知 scope 返回 undefined (fail-closed)', () => {
+    // В схеме стоит CHECK на scope; пересоздаём таблицу без него, чтобы
+    // проверить именно белый список в SessionStore.get (защита от старых
+    // или повреждённых строк).
+    stores.db.exec('DROP TABLE web_sessions');
+    stores.db.exec(
+      'CREATE TABLE web_sessions (session_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, scope TEXT NOT NULL, csrf_token TEXT NOT NULL, expires_at INTEGER NOT NULL)',
+    );
+    stores.db
+      .prepare(
+        'INSERT INTO web_sessions (session_hash, user_id, scope, csrf_token, expires_at) VALUES (?, ?, ?, ?, ?)',
+      )
+      .run('hash-unknown-scope', 'user-1', 'root', 'csrf', 9_999_999);
+    expect(stores.sessions.get('hash-unknown-scope', 1_000)).toBeUndefined();
+  });
 });
 
 describe('cookie 工具', () => {
@@ -103,8 +149,12 @@ describe('cookie 工具', () => {
     expect(buildClearCookie('sess', { secure: true })).toContain('Max-Age=0');
   });
 
-  it('两类 session 的 cookie 名不同', () => {
+  it('у трёх категорий session разные cookie', () => {
     expect(COOKIE_NAMES.owner).not.toBe(COOKIE_NAMES.viewer);
+    expect(COOKIE_NAMES.admin).not.toBe(COOKIE_NAMES.owner);
+    expect(COOKIE_NAMES.admin).not.toBe(COOKIE_NAMES.viewer);
+    expect(COOKIE_NAMES.admin).toBe('relay_admin_session');
+    expect(new Set(Object.values(COOKIE_NAMES)).size).toBe(3);
   });
 });
 

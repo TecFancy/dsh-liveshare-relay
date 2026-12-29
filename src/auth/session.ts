@@ -1,20 +1,22 @@
 /**
- * Web session：owner 和 viewer 两类会话，严格分域。
+ * Web session：owner、viewer 和 admin 三类会话，严格分域。
  *
  * 分域是安全边界：viewer 的 cookie 不能兑换 owner credential，
- * owner 的 cookie 不能访问访客页面。两者用不同的 cookie 名和不同的 scope 值。
+ * owner 的 cookie 不能访问访客页面，管理面板的 cookie 也不能打开
+ * owner/viewer 的入口。三类会话用不同的 cookie 名和不同的 scope 值。
  */
 
 import { randomToken, safeEqual } from '../shared/crypto.js';
 import { hashToken, type SessionStore, type SessionRecord } from '../store/index.js';
 
 /** session 的作用域。 */
-export type SessionScope = 'owner' | 'viewer';
+export type SessionScope = 'owner' | 'viewer' | 'admin';
 
-/** 两类 session 的 cookie 名，刻意不同。 */
+/** 各类 session 的 cookie 名，刻意不同。 */
 export const COOKIE_NAMES: Readonly<Record<SessionScope, string>> = {
   owner: 'relay_owner_session',
   viewer: 'relay_viewer_session',
+  admin: 'relay_admin_session',
 };
 
 /** 一个已签发的 session。 */
@@ -86,6 +88,17 @@ export class SessionService {
   /** 登出：删除 session。 */
   revoke(token: string): void {
     this.store.delete(hashToken(token));
+  }
+
+  /**
+   * 撤销某个用户的全部 session。
+   *
+   * 用于 `disable`、`banned`、撤销 `admin` 角色、重置密码、删除账号以及
+   * 个人资料页的「退出所有会话」：权限或密码变化后，旧的 cookie 不应继续有效。
+   * @param userId - id 用户。
+   */
+  revokeUser(userId: string): void {
+    this.store.deleteByUser(userId);
   }
 
   /** 清理过期 session。 */

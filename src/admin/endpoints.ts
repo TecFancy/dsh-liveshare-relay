@@ -16,10 +16,11 @@ import {
 } from "../http/index.js";
 import type { AuditStore, StoredUser } from "../store/index.js";
 import type { RateLimiter } from "../auth/rate-limit.js";
-import type {
-  AdminErrorCode,
-  AdminService,
-  CreateUserRequest,
+import {
+  ADMIN_API_ACTOR,
+  type AdminErrorCode,
+  type AdminService,
+  type CreateUserRequest,
 } from "./service.js";
 import {
   extractAdminToken,
@@ -52,7 +53,16 @@ function toUserView(user: StoredUser): Record<string, unknown> {
     providerId: user.providerId,
     createdAt: user.createdAt,
     updatedAt: user.updatedAt,
+    ...(user.deletedAt === undefined ? {} : { deletedAt: user.deletedAt }),
+    // Аккаунт «ожидает активации», пока у него нет ни пароля, ни привязанного
+    // внешнего ключа: сейчас единственный способ входа — пароль.
+    pendingActivation: user.passwordHash === undefined,
   };
+}
+
+/** Гарантия полноты покрытия: новый код ошибки не скомпилируется без статуса. */
+function assertNever(value: never): never {
+  throw new Error(`unhandled admin error code: ${String(value)}`);
 }
 
 /** HTTP-статус для кода ошибки админ-операции. */
@@ -60,33 +70,25 @@ function statusForAdminError(code: AdminErrorCode): number {
   switch (code) {
     case "user-not-found":
     case "share-not-found":
+    case "invite-not-found":
       return 404;
     case "user-exists":
+    case "subject-exists":
     case "last-owner":
     case "last-admin":
+    case "public-url-not-configured":
       return 409;
     case "invalid-user-id":
+    case "invalid-subject-id":
+    case "invalid-ttl":
     case "invalid-password":
     case "invalid-role":
     case "invalid-policy":
+    case "invite-invalid":
       return 400;
+    default:
+      return assertNever(code);
   }
-}
-
-/** Записать админ-действие в аудит. */
-function recordAudit(
-  deps: AdminDeps,
-  event: string,
-  detail: string,
-  outcome: string,
-): void {
-  deps.audit.record({
-    at: deps.now(),
-    event,
-    actorKey: "admin",
-    outcome,
-    detail,
-  });
 }
 
 type JsonObjectResult =
@@ -125,8 +127,15 @@ function methodNotAllowed(res: ServerResponse): boolean {
 }
 
 /** `GET /__liveshare/admin/users`. */
-function listUsers(res: ServerResponse, deps: AdminDeps): void {
-  sendJson(res, 200, { users: deps.service.listUsers().map(toUserView) });
+function listUsers(
+  res: ServerResponse,
+  deps: AdminDeps,
+  deleted: boolean,
+): void {
+  const users = deleted
+    ? deps.service.listDeletedUsers()
+    : deps.service.listUsers();
+  sendJson(res, 200, { users: users.map(toUserView) });
 }
 
 /** `GET /__liveshare/admin/users/:id`. */
@@ -164,12 +173,11 @@ async function createUser(
       ? { password: body["password"] }
       : {}),
   };
-  const outcome = await deps.service.createUser(request);
+  const outcome = await deps.service.createUser(request, ADMIN_API_ACTOR);
   if (!outcome.ok) {
     sendJson(res, statusForAdminError(outcome.error), { error: outcome.error });
     return;
   }
-  recordAudit(deps, "admin.user.create", `user=${outcome.value.userId}`, "ok");
   sendJson(res, 201, { user: toUserView(outcome.value) });
 }
 
@@ -186,32 +194,50 @@ async function updateUser(
     return;
   }
   const body = parsed.body;
+  // subjectId задаётся один раз при создании: смена ключа ACL молча лишила бы
+  // пользователя доступа к его шарам, поэтому запрос отклоняется целиком.
+  if ("subjectId" in body) {
+    sendJson(res, 400, { error: "invalid-request" });
+    return;
+  }
   const patch: { displayName?: string; disabled?: boolean } = {};
   if (typeof body["displayName"] === "string")
     patch.displayName = body["displayName"];
   if (typeof body["disabled"] === "boolean") patch.disabled = body["disabled"];
-  const outcome = deps.service.updateUser(userId, patch);
+  const outcome = deps.service.updateUser(userId, patch, ADMIN_API_ACTOR);
   if (!outcome.ok) {
     sendJson(res, statusForAdminError(outcome.error), { error: outcome.error });
     return;
   }
-  recordAudit(deps, "admin.user.update", `user=${userId}`, "ok");
   sendJson(res, 200, { user: toUserView(outcome.value) });
 }
 
-/** `DELETE /__liveshare/admin/users/:id`. */
+/** `DELETE /__liveshare/admin/users/:id` (мягкое удаление). */
 function deleteUser(
   res: ServerResponse,
   deps: AdminDeps,
   userId: string,
 ): void {
-  const outcome = deps.service.deleteUser(userId);
+  const outcome = deps.service.deleteUser(userId, ADMIN_API_ACTOR);
   if (!outcome.ok) {
     sendJson(res, statusForAdminError(outcome.error), { error: outcome.error });
     return;
   }
-  recordAudit(deps, "admin.user.delete", `user=${userId}`, "ok");
   sendJson(res, 200, { deleted: true });
+}
+
+/** `POST /__liveshare/admin/users/:id/restore`. */
+function restoreUser(
+  res: ServerResponse,
+  deps: AdminDeps,
+  userId: string,
+): void {
+  const outcome = deps.service.restoreUser(userId, ADMIN_API_ACTOR);
+  if (!outcome.ok) {
+    sendJson(res, statusForAdminError(outcome.error), { error: outcome.error });
+    return;
+  }
+  sendJson(res, 200, { user: toUserView(outcome.value) });
 }
 
 /** `POST /__liveshare/admin/users/:id/password`. */
@@ -228,12 +254,15 @@ async function resetPassword(
   }
   const password =
     typeof parsed.body["password"] === "string" ? parsed.body["password"] : "";
-  const outcome = await deps.service.resetPassword(userId, password);
+  const outcome = await deps.service.resetPassword(
+    userId,
+    password,
+    ADMIN_API_ACTOR,
+  );
   if (!outcome.ok) {
     sendJson(res, statusForAdminError(outcome.error), { error: outcome.error });
     return;
   }
-  recordAudit(deps, "admin.user.reset-password", `user=${userId}`, "ok");
   sendJson(res, 200, { updated: true });
 }
 
@@ -252,19 +281,74 @@ async function setRoles(
   const outcome = deps.service.setRoles(
     userId,
     stringArray(parsed.body["roles"]),
+    ADMIN_API_ACTOR,
   );
   if (!outcome.ok) {
     sendJson(res, statusForAdminError(outcome.error), { error: outcome.error });
     return;
   }
-  recordAudit(deps, "admin.user.set-roles", `user=${userId}`, "ok");
   sendJson(res, 200, { user: toUserView(outcome.value) });
+}
+
+/** `POST /__liveshare/admin/invites` (выпуск ссылки). */
+async function createInvite(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: AdminDeps,
+): Promise<void> {
+  const parsed = await readJsonObject(req, deps);
+  if (!parsed.ok) {
+    sendJson(res, parsed.status, { error: "invalid-request" });
+    return;
+  }
+  const rawTtl = parsed.body["ttlMs"];
+  // Нечисловой ttlMs не игнорируется: он превращается в NaN и отклоняется
+  // проверкой диапазона в сервисе (`invalid-ttl`), а не тихо подменяется дефолтом.
+  const ttlMs =
+    rawTtl === undefined
+      ? undefined
+      : typeof rawTtl === "number"
+        ? rawTtl
+        : Number.NaN;
+  const outcome = deps.service.issueInvite({
+    ...(ttlMs === undefined ? {} : { ttlMs }),
+    actorKey: ADMIN_API_ACTOR,
+  });
+  if (!outcome.ok) {
+    sendJson(res, statusForAdminError(outcome.error), { error: outcome.error });
+    return;
+  }
+  // URL с токеном показывается один раз и в аудит не попадает.
+  sendJson(res, 201, {
+    inviteId: outcome.value.inviteId,
+    url: outcome.value.url,
+    expiresAt: outcome.value.expiresAt,
+  });
+}
+
+/** `GET /__liveshare/admin/invites` (без токенов). */
+function listInvites(res: ServerResponse, deps: AdminDeps): void {
+  sendJson(res, 200, { invites: deps.service.listInvites() });
+}
+
+/** `DELETE /__liveshare/admin/invites/:inviteId`. */
+function revokeInvite(
+  res: ServerResponse,
+  deps: AdminDeps,
+  inviteId: string,
+): void {
+  const outcome = deps.service.revokeInvite(inviteId, ADMIN_API_ACTOR);
+  if (!outcome.ok) {
+    sendJson(res, statusForAdminError(outcome.error), { error: outcome.error });
+    return;
+  }
+  sendJson(res, 200, { revoked: outcome.value.revoked });
 }
 
 /**
  * `PUT /__liveshare/admin/shares/:id/policy`.
  *
- * Аудит пишет сам сервис (`share.policy.changed`), поэтому здесь `recordAudit`
+ * Аудит пишет сам сервис (`share.policy.changed`), поэтому здесь он
  * не дублируется.
  */
 async function setSharePolicy(
@@ -356,7 +440,8 @@ export async function routeAdmin(
 
   if (segments.length === 1 && segments[0] === "users") {
     if (method === "GET") {
-      listUsers(res, deps);
+      // По умолчанию только активные; `?deleted=1` — мягко удалённые.
+      listUsers(res, deps, url.searchParams.get("deleted") === "1");
       return true;
     }
     if (method === "POST") {
@@ -393,6 +478,32 @@ export async function routeAdmin(
     }
     if (action === "roles" && method === "PUT") {
       await setRoles(req, res, deps, userId);
+      return true;
+    }
+    if (action === "restore" && method === "POST") {
+      restoreUser(res, deps, userId);
+      return true;
+    }
+    return methodNotAllowed(res);
+  }
+
+  if (segments.length === 1 && segments[0] === "invites") {
+    if (method === "GET") {
+      listInvites(res, deps);
+      return true;
+    }
+    if (method === "POST") {
+      await createInvite(req, res, deps);
+      return true;
+    }
+    return methodNotAllowed(res);
+  }
+
+  if (segments.length === 2 && segments[0] === "invites") {
+    const inviteId = decodeURIComponent(segments[1] ?? "");
+    if (inviteId === "") return methodNotAllowed(res);
+    if (method === "DELETE") {
+      revokeInvite(res, deps, inviteId);
       return true;
     }
     return methodNotAllowed(res);
