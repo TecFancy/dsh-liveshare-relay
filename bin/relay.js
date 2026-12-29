@@ -21,13 +21,18 @@ Usage:
   dsh-liveshare-relay share <command> manage share policy in the SQLite store
 
 User commands:
-  user add <id> [--password <p>] [--display-name <n>] [--role <role>...]
-  user remove <id>
-  user list
+  user add <id> [--password <p>] [--no-password] [--display-name <n>] [--role <role>...]
+  user remove <id>                    soft delete (kept for restore)
+  user restore <id>                   restore a soft-deleted user
+  user purge <id> --force             permanently delete a user
+  user list [--deleted]               active users / soft-deleted users
   user reset-password <id> [--password <p>]
   user set-role <id> --role <role> [--remove]
   user disable <id>
   user enable <id>
+  user invite [--ttl 30m|12h|7d]      issue an invite link (needs RELAY_PUBLIC_URL)
+  user invites                        list invites with status and usedBy
+  user invite-revoke <inviteId>       revoke a pending invite
   user import <path>
   user export <path>
 
@@ -39,8 +44,9 @@ Required environment:
   RELAY_SIGNING_SECRET    base64url secret, >= 32 bytes, signs owner credentials
 
 Common environment:
-  RELAY_USERS_FILE        path to users.yaml; imported into SQLite on first start
-                          (needs an "owner" role to authorize a DSH host)
+  RELAY_USERS_FILE        path to users.yaml; merged into SQLite on every start
+                          (new users are added, existing rows are never overwritten;
+                          needs an "owner" role to authorize a DSH host)
   RELAY_HOST              listen address (default 127.0.0.1)
   RELAY_PORT              listen port (default 8787)
   RELAY_DATABASE_PATH     SQLite file (default ./data/relay.db)

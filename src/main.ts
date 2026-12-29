@@ -152,12 +152,13 @@ function viewerAssetPath(url: URL): string {
  * @returns Relay 实例。
  */
 export function createRelay(config: RelayConfig): Relay {
+  const logger = createLogger(config.log);
   const stores = openStores(config.databasePath);
-  // Первый запуск: переносим пользователей из users.yaml в SQLite (идемпотентно).
-  bootstrapUsersFromYaml(stores.users, config.usersFile, Date.now());
+  // users.yaml доливается на каждом старте: новые пользователи добавляются,
+  // существующие (в том числе мягко удалённые в панели) не перетираются.
+  bootstrapUsersFromYaml(stores.users, config.usersFile, Date.now(), logger);
   const users = new UserDirectory(stores.users);
   const auth = buildAuthRegistry(users, config.authProviders);
-  const logger = createLogger(config.log);
   const sessions = new SessionService(stores.sessions, config.sessionTtlMs);
   const loginLimiter = new RateLimiter(
     config.loginMaxAttempts,

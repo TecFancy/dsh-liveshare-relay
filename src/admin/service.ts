@@ -319,6 +319,34 @@ export class AdminService {
     return restored === undefined ? err("user-not-found") : ok(restored);
   }
 
+  /**
+   * Жёстко удалить пользователя (необратимо; роли уходят каскадом).
+   *
+   * Штатный путь удаления — мягкое удаление ({@link AdminService.deleteUser});
+   * `purge` нужен только для CLI-команды `user purge` и в веб-панели не
+   * выставляется. Guard «последней возможности» действует и здесь: жёсткое
+   * удаление последнего активного owner/admin необратимо, в отличие от мягкого.
+   * Уже мягко удалённый аккаунт прав не имеет (`capabilitiesOf` →
+   * `NO_CAPABILITIES`), поэтому guard пропускает его автоматически.
+   * @param userId - id пользователя.
+   * @param actorKey - кто удалил.
+   * @returns id удалённого пользователя.
+   */
+  purgeUser(
+    userId: string,
+    actorKey: string = ADMIN_API_ACTOR,
+  ): AdminOutcome<{ readonly userId: string }> {
+    if (this.deps.users.find(userId) === undefined) {
+      return err("user-not-found");
+    }
+    const guard = this.capabilityGuard(userId, [], false);
+    if (guard !== undefined) return err(guard);
+    // Сессии уходят в той же транзакции (`UserStore.purge`).
+    if (!this.deps.users.purge(userId)) return err("user-not-found");
+    this.recordAudit("admin.user.purge", `user=${userId}`, actorKey);
+    return ok({ userId });
+  }
+
   /** Сбросить пароль. */
   async resetPassword(
     userId: string,

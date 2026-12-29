@@ -23,6 +23,16 @@ export const USER_ROLES = [
 export type UserRole = (typeof USER_ROLES)[number];
 
 /**
+ * Роли, которые не удаляются из модели, но помечены deprecated.
+ *
+ * `watch-only` как роль дублирует пер-шаровую политику (`shares.policy`),
+ * которая и остаётся рабочим механизмом: веб-формы deprecated-роли не
+ * предлагают, CLI при назначении печатает предупреждение, существующие носители
+ * продолжают работать (`canInteract = false`).
+ */
+export const DEPRECATED_ROLES: readonly UserRole[] = ["watch-only"];
+
+/**
  * Возможности, выведенные из набора ролей.
  *
  * Обработчики проверяют именно capabilities, а не роли напрямую: так добавление
