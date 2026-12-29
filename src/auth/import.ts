@@ -29,5 +29,5 @@ export function bootstrapUsersFromYaml(
   if (!users.isEmpty()) return 0;
   if (usersFile === "" || !existsSync(usersFile)) return 0;
   const records = loadUsers(usersFile);
-  return users.importUsers(records, now);
+  return users.importUsers(records, now).added;
 }

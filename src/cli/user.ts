@@ -232,8 +232,8 @@ export async function runUserCommand(
         return 2;
       }
       const records = loadUsers(path);
-      const imported = stores.users.importUsers(records, now);
-      out(`imported ${String(imported)} user(s)`);
+      const { added, skipped } = stores.users.importUsers(records, now);
+      out(`imported ${String(added)}, skipped ${String(skipped)}`);
       return 0;
     }
     case "export": {

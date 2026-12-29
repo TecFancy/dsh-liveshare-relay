@@ -105,7 +105,7 @@ export class AdminService {
     if (!USER_ID_PATTERN.test(userId)) return err("invalid-user-id");
     const roles = normalizeRoles(input.roles);
     if (roles === undefined) return err("invalid-role");
-    if (this.deps.users.get(userId) !== undefined) return err("user-exists");
+    if (this.deps.users.find(userId) !== undefined) return err("user-exists");
 
     let passwordHash: string | undefined;
     if (input.password !== undefined && input.password !== "") {
@@ -149,13 +149,13 @@ export class AdminService {
     return updated === undefined ? err("user-not-found") : ok(updated);
   }
 
-  /** Удалить пользователя. */
+  /** Мягко удалить пользователя. */
   deleteUser(userId: string): AdminOutcome<{ readonly userId: string }> {
     const user = this.deps.users.get(userId);
     if (user === undefined) return err("user-not-found");
     const guard = this.capabilityGuard(userId, [], false);
     if (guard !== undefined) return err(guard);
-    this.deps.users.delete(userId);
+    this.deps.users.softDelete(userId, this.deps.now());
     return ok({ userId });
   }
 
