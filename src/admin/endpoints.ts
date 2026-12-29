@@ -66,7 +66,7 @@ function assertNever(value: never): never {
 }
 
 /** HTTP-статус для кода ошибки админ-операции. */
-function statusForAdminError(code: AdminErrorCode): number {
+export function statusForAdminError(code: AdminErrorCode): number {
   switch (code) {
     case "user-not-found":
     case "share-not-found":

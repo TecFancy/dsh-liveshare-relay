@@ -21,6 +21,8 @@ import { createLogger, type Logger } from "./log/index.js";
 import { AdminService } from "./admin/service.js";
 import { routeAdmin, type AdminDeps } from "./admin/endpoints.js";
 import { routeRegister, type RegisterDeps } from "./admin/register.js";
+import { routeAdminUi } from "./admin/ui/routes.js";
+import type { AdminUiDeps } from "./admin/ui/session.js";
 import { routeProfile, type ProfileDeps } from "./admin/profile.js";
 import { SessionService } from "./auth/session.js";
 import {
@@ -245,6 +247,21 @@ export function createRelay(config: RelayConfig): Relay {
     maxBodyBytes: config.maxRequestBodyBytes,
     now,
   };
+  // Веб-панель администратора (§7): отдельный контур со входом по роли `admin`;
+  // при `RELAY_ADMIN_UI_ENABLED=false` маршруты не обрабатываются (общий 404).
+  const adminUiDeps: AdminUiDeps = {
+    enabled: config.adminUiEnabled,
+    service: adminService,
+    users: stores.users,
+    audit: stores.audit,
+    auth,
+    sessions,
+    limiter: loginLimiter,
+    trustProxy: config.trustProxy,
+    publicUrl: config.publicUrl,
+    maxBodyBytes: config.maxRequestBodyBytes,
+    now,
+  };
   // Регистрация по приглашению (§4): анонимная страница со одноразовым токеном.
   const registerDeps: RegisterDeps = {
     service: adminService,
@@ -460,6 +477,10 @@ export function createRelay(config: RelayConfig): Relay {
 
     // админ-контур: отдельная аутентификация по специальному токену
     if (await routeAdmin(req, res, url, adminDeps)) return;
+
+    // Веб-панель администратора: свой вход по роли `admin`, cookie
+    // `relay_admin_session`; `RELAY_ADMIN_UI_ENABLED=false` → 404 для всех (§1.2).
+    if (await routeAdminUi(req, res, url, adminUiDeps)) return;
 
     // Регистрация по приглашению и профиль (§4, §6): до owner/viewer-веток, чтобы
     // токен приглашения и сеанс профиля не зависели от `shareId` в запросе.

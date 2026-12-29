@@ -129,6 +129,7 @@ ${error}
   <input id="password" name="password" type="password" autocomplete="current-password" required>
   <button type="submit">Sign in</button>
 </form>
+<p class="lede"><a href="/__liveshare/profile">Profile</a></p>
 </body></html>`;
 }
 

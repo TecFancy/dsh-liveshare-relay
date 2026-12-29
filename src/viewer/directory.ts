@@ -139,6 +139,7 @@ export function renderShareDirectory(
   <h1>LiveShare 分享列表</h1>
   <p class="lede">${escapeHtml(displayName)} 的分享（只显示本账号自己的、未停止且未过期的链接）</p>
   ${rows}
+  <p class="meta"><a href="/__liveshare/profile">Profile</a></p>
 </main>
 </body>
 </html>`;
