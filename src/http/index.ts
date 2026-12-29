@@ -61,6 +61,30 @@ export async function readForm(req: IncomingMessage, limit: number): Promise<Rec
   return result;
 }
 
+/**
+ * Прочитать форму с повторяющимися полями (`roles=viewer&roles=owner`).
+ *
+ * `readForm` схлопывает одноимённые поля в последнее значение, а чекбоксы ролей
+ * на странице регистрации и в профиле приходят именно списком (§4.2, §6.2).
+ * @param req - запрос.
+ * @param limit - байтовый лимит.
+ * @returns поля формы: имя → все присланные значения в порядке появления.
+ */
+export async function readFormAll(
+  req: IncomingMessage,
+  limit: number,
+): Promise<Record<string, string[]>> {
+  const raw = await readBody(req, limit);
+  const params = new URLSearchParams(raw.toString('utf8'));
+  const result: Record<string, string[]> = {};
+  for (const [key, value] of params) {
+    const list = result[key];
+    if (list === undefined) result[key] = [value];
+    else list.push(value);
+  }
+  return result;
+}
+
 /** 写一个 JSON 响应。 */
 export function sendJson(res: ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body);

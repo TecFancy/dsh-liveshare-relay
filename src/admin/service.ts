@@ -27,6 +27,7 @@ import { randomToken, toIsoString } from "../shared/crypto.js";
 import {
   hashToken,
   type AuditStore,
+  type InviteRecord,
   type InviteStore,
   type ShareStore,
   type StoredUser,
@@ -486,6 +487,46 @@ export class AdminService {
   }
 
   /**
+   * Проверить ссылку приглашения, не расходуя его.
+   *
+   * Тот же шаг 2 §3.2, что и в `registerFromInvite`, но только чтение: странице
+   * регистрации нужно отличить живую ссылку от заглушки (§4.1) до того, как
+   * пользователь заполнит форму.
+   * @param token - токен из ссылки приглашения.
+   * @returns id и срок действия, либо `invite-invalid` для любого несоответствия
+   *   (нет токена, мусор, истёк, использован, отозван — без деталей).
+   */
+  checkInvite(
+    token: string,
+  ): AdminOutcome<{ readonly inviteId: string; readonly expiresAt: number }> {
+    const invite = this.pendingInvite(token);
+    if (invite === undefined) return err("invite-invalid");
+    return ok({ inviteId: invite.inviteId, expiresAt: invite.expiresAt });
+  }
+
+  /**
+   * Найти приглашение по токену ссылки, если оно ещё действительно.
+   *
+   * Единая проверка для `checkInvite` и `registerFromInvite`: токен не пуст,
+   * запись есть, приглашение не использовано, не отозвано и не истекло.
+   * @param token - токен из ссылки.
+   * @returns запись приглашения или undefined.
+   */
+  private pendingInvite(token: string): InviteRecord | undefined {
+    if (token === "") return undefined;
+    const invite = this.deps.invites.getByTokenHash(hashToken(token));
+    if (
+      invite === undefined ||
+      invite.usedAt !== undefined ||
+      invite.revokedAt !== undefined ||
+      invite.expiresAt <= this.deps.now()
+    ) {
+      return undefined;
+    }
+    return invite;
+  }
+
+  /**
    * Зарегистрировать аккаунт по приглашению.
    *
    * Порядок проверок (§3.2): токен → логин → роли → пароль → занятость логина.
@@ -502,18 +543,9 @@ export class AdminService {
     input: RegisterFromInviteRequest,
     actorKey?: string,
   ): Promise<AdminOutcome<RegisterResult>> {
-    if (token === "") return err("invite-invalid");
     const tokenHash = hashToken(token);
     const now = this.deps.now();
-    const invite = this.deps.invites.getByTokenHash(tokenHash);
-    if (
-      invite === undefined ||
-      invite.usedAt !== undefined ||
-      invite.revokedAt !== undefined ||
-      invite.expiresAt <= now
-    ) {
-      return err("invite-invalid");
-    }
+    if (this.pendingInvite(token) === undefined) return err("invite-invalid");
     const login = input.login.trim();
     if (!isValidIdentifier(login)) return err("invalid-user-id");
     const roles = normalizeRegistrationRoles(input.roles);

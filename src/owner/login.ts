@@ -24,6 +24,10 @@ import type { UserDirectory } from "../auth/users.js";
 import type { AuthRegistry } from "../auth/providers/registry.js";
 import type { RateLimiter } from "../auth/rate-limit.js";
 import { safeReturnTo } from "../auth/redirect.js";
+import {
+  RELAY_IDENTITY_PROVIDER,
+  RELAY_IDENTITY_TENANT,
+} from "../auth/identity.js";
 
 /** 登录端点的依赖。 */
 export interface LoginDeps {
@@ -88,8 +92,8 @@ export function ensureOwnerRecord(
     ownerId: user.userId,
     subjectId: user.subjectId,
     displayName: user.displayName,
-    providerId: "relay",
-    tenantId: "default",
+    providerId: RELAY_IDENTITY_PROVIDER,
+    tenantId: RELAY_IDENTITY_TENANT,
   });
   return user.userId;
 }

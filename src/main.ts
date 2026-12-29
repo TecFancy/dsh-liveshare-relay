@@ -20,7 +20,13 @@ import type { AuthRegistry } from "./auth/providers/registry.js";
 import { createLogger, type Logger } from "./log/index.js";
 import { AdminService } from "./admin/service.js";
 import { routeAdmin, type AdminDeps } from "./admin/endpoints.js";
+import { routeRegister, type RegisterDeps } from "./admin/register.js";
+import { routeProfile, type ProfileDeps } from "./admin/profile.js";
 import { SessionService } from "./auth/session.js";
+import {
+  RELAY_IDENTITY_PROVIDER,
+  RELAY_IDENTITY_TENANT,
+} from "./auth/identity.js";
 import { RateLimiter } from "./auth/rate-limit.js";
 import {
   sendJson,
@@ -239,6 +245,28 @@ export function createRelay(config: RelayConfig): Relay {
     maxBodyBytes: config.maxRequestBodyBytes,
     now,
   };
+  // Регистрация по приглашению (§4): анонимная страница со одноразовым токеном.
+  const registerDeps: RegisterDeps = {
+    service: adminService,
+    sessions,
+    trustProxy: config.trustProxy,
+    publicUrl: config.publicUrl,
+    maxBodyBytes: config.maxRequestBodyBytes,
+    now,
+  };
+  // Профиль (§6): самообслуживание любого веб-сеанса; `users` — хранилище, а не
+  // `UserDirectory`: роли меняются мимо guard'а админ-сервиса (§6.2).
+  const profileDeps: ProfileDeps = {
+    users: stores.users,
+    auth,
+    sessions,
+    limiter: loginLimiter,
+    audit: stores.audit,
+    trustProxy: config.trustProxy,
+    publicUrl: config.publicUrl,
+    maxBodyBytes: config.maxRequestBodyBytes,
+    now,
+  };
 
   const server = createServer((req, res) => {
     void handleRequest(req, res).catch((error: unknown) => {
@@ -432,6 +460,12 @@ export function createRelay(config: RelayConfig): Relay {
 
     // админ-контур: отдельная аутентификация по специальному токену
     if (await routeAdmin(req, res, url, adminDeps)) return;
+
+    // Регистрация по приглашению и профиль (§4, §6): до owner/viewer-веток, чтобы
+    // токен приглашения и сеанс профиля не зависели от `shareId` в запросе.
+    // Профиль не закрыт `RELAY_ADMIN_UI_ENABLED`: это самообслуживание, а не панель.
+    if (await routeRegister(req, res, url, registerDeps)) return;
+    if (await routeProfile(req, res, url, profileDeps)) return;
 
     // owner 登录
     if (path === "/__liveshare/owner-login") {
@@ -757,8 +791,8 @@ export function createRelay(config: RelayConfig): Relay {
     if (!users.capabilitiesOf(user.userId).canView) return undefined;
     return {
       actor: {
-        providerId: "relay",
-        tenantId: "default",
+        providerId: RELAY_IDENTITY_PROVIDER,
+        tenantId: RELAY_IDENTITY_TENANT,
         subjectId: user.subjectId,
       },
       displayName: user.displayName,
@@ -870,6 +904,8 @@ export async function main(): Promise<void> {
     relay.denyLimiter.prune(now);
     relay.authService.prune(now);
     relay.stores.sessions.prune(now);
+    // Терминальные приглашения живут ограниченный срок (история в панели), но не вечно.
+    relay.stores.invites.prune(now);
     relay.stores.audit.prune(now - 90 * 24 * 3600_000);
     // 空闲超时的流：通过 RPC 通知 owner 取消，而不是 tunnel.cancel。
     // tunnel.cancel 取消的是 pending 请求（按 tunnel 自己的 id 编号），
@@ -882,8 +918,8 @@ export async function main(): Promise<void> {
           expired.shareId,
           { op: "stream-cancel", id: expired.id },
           expired.actor ?? {
-            providerId: "relay",
-            tenantId: "default",
+            providerId: RELAY_IDENTITY_PROVIDER,
+            tenantId: RELAY_IDENTITY_TENANT,
             subjectId: "relay-pruner",
           },
         )
